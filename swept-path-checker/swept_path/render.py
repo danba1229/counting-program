@@ -41,8 +41,11 @@ class DrawingRenderer:
         return int(np.count_nonzero(self._visible(width, height, s, tx, ty)))
 
     def render(self, width: int, height: int, s: float, tx: float, ty: float,
-               obstacle_layers: set[str]) -> Image.Image:
-        """화면 변환 canvas = (x*s + tx, -y*s + ty) [x, y 는 m] 로 width x height 이미지 생성."""
+               obstacle_layers: set[str], use_colors: bool = False) -> Image.Image:
+        """화면 변환 canvas = (x*s + tx, -y*s + ty) [x, y 는 m] 로 width x height 이미지 생성.
+
+        use_colors: 도면 색으로 그린다 (아니면 장애물 = 검정, 그 밖 = 회색).
+        """
         width, height = max(int(width), 1), max(int(height), 1)
         img = Image.new("RGB", (width, height), COLOR_BG)
         d = self.d
@@ -103,9 +106,41 @@ class DrawingRenderer:
                 draw.line(flat_list[pos:pos + 2 * n], fill=color, width=1)
                 pos += 2 * n
 
+        if use_colors and d.colors is not None and len(d.colors) == len(d.layer_index):
+            disp = display_colors(d.colors[idx], is_obst)
+            # 장애물 아닌 선을 먼저, 장애물을 나중에 (위에 보이도록)
+            for obst in (False, True):
+                part = is_obst == obst
+                for rgb in np.unique(disp[part]).tolist():
+                    draw_group(part & (disp == rgb), ((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255))
+            return img
         draw_group(~is_obst, COLOR_OTHER)
         draw_group(is_obst, COLOR_OBSTACLE)
         return img
+
+
+def display_colors(rgb: np.ndarray, is_obstacle: np.ndarray) -> np.ndarray:
+    """CAD 색(검은 배경 기준) → 흰 배경 화면에서 쓸 색 (0xRRGGBB).
+
+    - 흰색(7번)처럼 아주 밝은 색은 검정에 가깝게, 노랑·하늘색처럼 밝은 색은 조금 진하게 바꾼다.
+    - 장애물이 아닌 선은 같은 색을 흐리게(흰색 쪽으로) 그려 장애물과 구분한다.
+    """
+    rgb = np.asarray(rgb, dtype=np.int64)
+    c = np.stack([(rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255], axis=1).astype(float)
+    lum = (0.299 * c[:, 0] + 0.587 * c[:, 1] + 0.114 * c[:, 2]) / 255.0
+    sat = (c.max(axis=1) - c.min(axis=1)) / 255.0
+    # 무채색에 가까운 밝은 색(흰색·밝은 회색) → 진한 회색/검정
+    grayish = (sat < 0.15) & (lum > 0.6)
+    c[grayish] = 32.0 + (lum[grayish, None] - 0.6) * 0.0
+    # 밝은 유채색 → 밝기를 0.55 정도로 낮춤
+    light = ~grayish & (lum > 0.55)
+    if light.any():
+        c[light] *= (0.55 / lum[light])[:, None]
+    other = ~np.asarray(is_obstacle, dtype=bool)
+    if other.any():
+        c[other] = c[other] * 0.45 + 255.0 * 0.55
+    c = np.clip(np.rint(c), 0, 255).astype(np.int64)
+    return (c[:, 0] << 16) | (c[:, 1] << 8) | c[:, 2]
 
 
 def preview_transform(base: Image.Image, base_view: tuple[float, float, float],

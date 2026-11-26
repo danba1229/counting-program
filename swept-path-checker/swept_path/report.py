@@ -92,7 +92,7 @@ def _nice_length(meters: float) -> float:
 
 def render_figure(analysis: Analysis, scenario: Scenario, size: tuple[int, int], drawing=None,
                   obstacle_layers: set[str] | None = None, bounds: tuple[float, float, float, float] | None = None,
-                  line_scale: float = 1.0, labels: bool = True) -> Image.Image:
+                  line_scale: float = 1.0, labels: bool = True, use_colors: bool = False) -> Image.Image:
     """도면 + 궤적 그림. bounds (m): 그릴 범위, 없으면 궤적 전체에 여유를 둔다."""
     w, h = size
     if bounds is None:
@@ -117,7 +117,7 @@ def render_figure(analysis: Analysis, scenario: Scenario, size: tuple[int, int],
         return list(zip((a[:, 0] * s + tx).tolist(), (-a[:, 1] * s + ty).tolist()))
 
     if drawing is not None:
-        img = DrawingRenderer(drawing).render(w, h, s, tx, ty, obstacle_layers or set())
+        img = DrawingRenderer(drawing).render(w, h, s, tx, ty, obstacle_layers or set(), use_colors)
     else:
         img = Image.new("RGB", (w, h), (255, 255, 255))
     lw = max(int(round(2 * line_scale)), 1)
@@ -319,7 +319,7 @@ def _detail_page(analysis: Analysis, drawing_name: str, conditions: dict | None,
 
 
 def build_pages(analysis: Analysis, scenario: Scenario, drawing=None, obstacle_layers: set[str] | None = None,
-                conditions: dict | None = None) -> list[Image.Image]:
+                conditions: dict | None = None, use_colors: bool = False) -> list[Image.Image]:
     drawing_name = drawing.path.name if drawing is not None and drawing.path else ""
     ncol = min(len(analysis.collisions), 4)
     pages = 2 + (1 if ncol else 0)
@@ -330,7 +330,7 @@ def build_pages(analysis: Analysis, scenario: Scenario, drawing=None, obstacle_l
     top = _header(d, "차량 회전 궤적 검토", analysis, 1, pages)
     fig_box = (MARGIN, top + 60, PAGE[0] - MARGIN, PAGE[1] - 130)
     fw, fh_ = fig_box[2] - fig_box[0], fig_box[3] - fig_box[1]
-    fig = render_figure(analysis, scenario, (fw, fh_), drawing, obstacle_layers)
+    fig = render_figure(analysis, scenario, (fw, fh_), drawing, obstacle_layers, use_colors=use_colors)
     p1.paste(fig, fig_box[:2])
     d.rectangle(fig_box, outline=C_BORDER, width=2)
     sim = analysis.sim
@@ -360,7 +360,8 @@ def build_pages(analysis: Analysis, scenario: Scenario, drawing=None, obstacle_l
             hh = half * ch / cw if cw >= ch else half
             hw = half if cw >= ch else half * cw / ch
             fig = render_figure(analysis, scenario, (cw, ch), drawing, obstacle_layers,
-                                bounds=(c.x - hw, c.y - hh, c.x + hw, c.y + hh), line_scale=1.2)
+                                bounds=(c.x - hw, c.y - hh, c.x + hw, c.y + hh), line_scale=1.2,
+                                use_colors=use_colors)
             p3.paste(fig, (x, y))
             d.rectangle([x, y, x + cw, y + ch], outline=C_BORDER, width=2)
             part = "트레일러" if c.part == "trailer" else "차체"
@@ -374,19 +375,22 @@ def build_pages(analysis: Analysis, scenario: Scenario, drawing=None, obstacle_l
 
 
 def export_pdf(analysis: Analysis, scenario: Scenario, out_path: str | Path, drawing=None,
-               obstacle_layers: set[str] | None = None, conditions: dict | None = None) -> Path:
+               obstacle_layers: set[str] | None = None, conditions: dict | None = None,
+               use_colors: bool = False) -> Path:
     out_path = Path(out_path)
-    pages = build_pages(analysis, scenario, drawing, obstacle_layers, conditions)
+    pages = build_pages(analysis, scenario, drawing, obstacle_layers, conditions, use_colors)
     pages[0].save(out_path, "PDF", resolution=DPI, save_all=True, append_images=pages[1:],
                   title="차량 회전 궤적 검토", author="SweptPathChecker")
     return out_path
 
 
 def export_png(analysis: Analysis, scenario: Scenario, out_path: str | Path, drawing=None,
-               obstacle_layers: set[str] | None = None, conditions: dict | None = None) -> Path:
+               obstacle_layers: set[str] | None = None, conditions: dict | None = None,
+               use_colors: bool = False) -> Path:
     """1쪽(판정 + 전체 궤적 그림)을 이미지로 저장."""
     out_path = Path(out_path)
-    build_pages(analysis, scenario, drawing, obstacle_layers, conditions)[0].save(out_path, dpi=(DPI, DPI))
+    build_pages(analysis, scenario, drawing, obstacle_layers, conditions, use_colors)[0].save(
+        out_path, dpi=(DPI, DPI))
     return out_path
 
 

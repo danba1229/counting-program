@@ -35,8 +35,13 @@ SKIP_TYPES = {
 
 _U_ESCAPE = re.compile(r"\\U\+([0-9A-Fa-f]{4})")
 
+
+def _unescape(name: str) -> str:
+    """옛 형식 DXF 의 유니코드 표기 (\\U+BCBD → 벽)."""
+    return _U_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), name) if "\\U+" in name else name
+
 # 변환 방식이 바뀌면 올려서 예전 캐시를 무효화한다.
-CACHE_VERSION = 5
+CACHE_VERSION = 6  # 6: 선 색(colors) 추가
 CACHE_KEEP = 20  # 캐시 파일 최대 개수 (오래된 것부터 삭제)
 
 # 기본으로 장애물에서 제외할 레이어 이름 패턴.
@@ -110,6 +115,7 @@ class Drawing:
     path: Path
     polylines: list[np.ndarray] = field(default_factory=list)  # 도면 단위 좌표 (N,2)
     layers: list[str] = field(default_factory=list)  # polylines와 같은 길이
+    color_list: list[int] = field(default_factory=list)  # polylines와 같은 길이 (읽는 중에만 사용)
     layer_counts: dict[str, int] = field(default_factory=dict)
     insunits: int = 0
     unit_scale: float = 0.001  # 도면 단위 → m
@@ -122,6 +128,8 @@ class Drawing:
     bboxes: np.ndarray | None = None  # (N,4) xmin, ymin, xmax, ymax (도면 단위)
     layer_index: np.ndarray | None = None  # (N,) layer_names 위치
     layer_names: list[str] = field(default_factory=list)
+    # (N,) 선 색 0xRRGGBB (CAD 기준 색, 흰 배경 보정 전). 색 정보가 없으면 None.
+    colors: np.ndarray | None = None
     # 프로그램 안에서 지운 선 (원본 파일은 그대로). 화면·충돌 검사·선 고르기에서 빠진다.
     # 백그라운드 그리기와 겹쳐도 안전하도록 바꿀 때마다 새 배열로 교체한다.
     removed: np.ndarray | None = None  # (N,) bool
@@ -134,11 +142,16 @@ class Drawing:
         lengths = np.array([len(p) for p in self.polylines], dtype=np.int64)
         offsets = np.concatenate([[0], np.cumsum(lengths)]) if n else np.zeros(1, dtype=np.int64)
         verts = np.concatenate(list(self.polylines)) if n else np.zeros((0, 2))
-        self.set_arrays(verts, offsets, np.array([pos[x] for x in self.layers], dtype=np.int32), names)
+        colors = np.array(self.color_list, dtype=np.int32) if len(self.color_list) == n and n else None
+        self.set_arrays(verts, offsets, np.array([pos[x] for x in self.layers], dtype=np.int32), names, colors)
+        self.color_list = []
 
     def set_arrays(self, verts: np.ndarray, offsets: np.ndarray, layer_index: np.ndarray,
-                   layer_names: list[str]) -> None:
+                   layer_names: list[str], colors: np.ndarray | None = None) -> None:
         """배열로 직접 채운다. polylines / layers 는 배열을 들여다보는 가벼운 목록이 된다."""
+        if colors is not None and len(colors) != len(layer_index):
+            colors = None
+        self.colors = None if colors is None else np.asarray(colors, dtype=np.int32)
         self.verts = np.ascontiguousarray(verts, dtype=float)
         self.offsets = np.asarray(offsets, dtype=np.int64)
         self.layer_index = np.asarray(layer_index, dtype=np.int32)
@@ -440,7 +453,8 @@ def _load_fast(path: Path, flatten_tol_m: float, progress) -> Drawing:
         return helper.primitive(entity, tol)
 
     conv = fastdxf.Converter(parsed, flatten_tol_m / scale, fallback)
-    verts, counts, layers = conv.records(parsed.msp, conv.tol, 0, progress)
+    verts, counts, layers, colors = conv.records(parsed.msp, conv.tol, 0, progress)
+    colors = _resolve_colors(colors, layers, conv.layer_rgb)
     # 쓰이는 레이어만, 이름순으로 다시 번호를 매긴다
     used = np.unique(layers)
     names = [parsed.layer_names[i] for i in used.tolist()]
@@ -448,8 +462,28 @@ def _load_fast(path: Path, flatten_tol_m: float, progress) -> Drawing:
     remap = np.zeros(len(parsed.layer_names), dtype=np.int32)
     remap[used[order]] = np.arange(len(order), dtype=np.int32)
     offsets = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
-    drawing.set_arrays(verts, offsets, remap[layers] if len(layers) else layers, [names[i] for i in order.tolist()])
+    drawing.set_arrays(verts, offsets, remap[layers] if len(layers) else layers, [names[i] for i in order.tolist()],
+                       colors)
     return drawing
+
+
+def _resolve_colors(colors: np.ndarray, layers: np.ndarray, layer_rgb: np.ndarray) -> np.ndarray:
+    """ByLayer → 레이어 색, 남은 ByBlock(블록 밖) → 흰색(7번)."""
+    from .fastdxf import BYBLOCK, BYLAYER
+
+    colors = np.asarray(colors, dtype=np.int32).copy()
+    if not len(colors):
+        return colors
+    by_layer = colors == BYLAYER
+    if by_layer.any():
+        idx = np.asarray(layers)[by_layer]
+        lr = np.full(int(idx.max()) + 1, 0xFFFFFF, dtype=np.int32)
+        k = min(len(lr), len(layer_rgb))
+        lr[:k] = np.asarray(layer_rgb, dtype=np.int32)[:k]
+        colors[by_layer] = lr[idx]
+    colors[colors == BYBLOCK] = 0xFFFFFF
+    colors[colors < 0] = 0xFFFFFF
+    return colors
 
 
 def _load_ezdxf(path: Path, flatten_tol_m: float, progress) -> Drawing:
@@ -474,6 +508,7 @@ def _load_ezdxf(path: Path, flatten_tol_m: float, progress) -> Drawing:
         collector.add_top(entity)
         if progress and i % 5000 == 0 and i:
             progress(f"객체 변환 중... {i:,} / {n:,}")
+    collector.resolve_colors()
     drawing.build_index()
     return drawing
 
@@ -508,7 +543,8 @@ def _write_cache(cache_file: Path, d: Drawing) -> None:
             "layer_counts": d.layer_counts, "version": CACHE_VERSION,
         }
         tmp = cache_file.with_suffix(".tmp.npz")
-        np.savez(tmp, verts=d.verts, offsets=d.offsets, layer_index=d.layer_index,
+        extra = {} if d.colors is None else {"colors": d.colors}
+        np.savez(tmp, verts=d.verts, offsets=d.offsets, layer_index=d.layer_index, **extra,
                  meta=np.frombuffer(json.dumps(meta, ensure_ascii=False).encode("utf-8"), dtype=np.uint8))
         os.replace(tmp, cache_file)
         files = sorted(cache_file.parent.glob("*.npz"), key=lambda f: f.stat().st_mtime, reverse=True)
@@ -565,7 +601,8 @@ def _read_cache(cache_file: Path, path: Path) -> Drawing | None:
             d = Drawing(path=path, insunits=meta["insunits"], unit_scale=meta["unit_scale"],
                         unit_guessed=meta["unit_guessed"], skipped=meta["skipped"])
             verts, offsets, layer_index = z["verts"], z["offsets"], z["layer_index"]
-        d.set_arrays(verts, offsets, layer_index, meta["layer_names"])
+            colors = z["colors"] if "colors" in z.files else None
+        d.set_arrays(verts, offsets, layer_index, meta["layer_names"], colors)
         try:
             os.utime(cache_file)  # 최근 사용 표시 (오래된 캐시부터 지움)
         except OSError:
@@ -615,18 +652,49 @@ class _Collector:
         self.doc = doc
         self.d = drawing
         self.tol = tol
-        self.block_cache: dict[tuple[str, float], list[tuple[np.ndarray, str]]] = {}
+        self.block_cache: dict[tuple[str, float], list[tuple[np.ndarray, str, int]]] = {}
+        self.layer_rgb: dict[str, int] = {}
+        if doc is not None:
+            from .fastdxf import color_code
+
+            for lay in doc.layers:
+                try:
+                    aci = lay.dxf.get("color", 7)
+                    rgb = color_code(aci if aci not in (0, 256) else 7, lay.dxf.get("true_color"))
+                except Exception:
+                    rgb = 0xFFFFFF
+                self.layer_rgb[_unescape(lay.dxf.name)] = rgb if rgb >= 0 else 0xFFFFFF
+
+    def resolve_colors(self) -> None:
+        """읽는 동안 남겨 둔 ByLayer/ByBlock 색을 실제 색으로 바꾼다."""
+        from .fastdxf import BYLAYER
+
+        d = self.d
+        d.color_list = [
+            (self.layer_rgb.get(lay, 0xFFFFFF) if c == BYLAYER else (0xFFFFFF if c < 0 else c))
+            for c, lay in zip(d.color_list, d.layers)
+        ]
 
     def skip(self, key: str) -> None:
         self.d.skipped[key] = self.d.skipped.get(key, 0) + 1
 
     def add_top(self, entity) -> None:
-        for pts, layer in self.entity_geometry(entity, depth=0, tol=self.tol):
+        for pts, layer, color in self.entity_geometry(entity, depth=0, tol=self.tol):
             self.d.polylines.append(pts)
             self.d.layers.append(layer)
+            self.d.color_list.append(color)
 
-    def entity_geometry(self, entity, depth: int, tol: float) -> list[tuple[np.ndarray, str]]:
-        """(폴리라인, 레이어) 목록. 레이어가 '0'이면 상위 삽입 레이어를 따른다.
+    @staticmethod
+    def _entity_color(entity) -> int:
+        from .fastdxf import color_code
+
+        try:
+            return color_code(entity.dxf.get("color", 256), entity.dxf.get("true_color"))
+        except Exception:
+            return color_code(None, None)
+
+    def entity_geometry(self, entity, depth: int, tol: float) -> list[tuple[np.ndarray, str, int]]:
+        """(폴리라인, 레이어, 색 코드) 목록. 레이어가 '0'이면 상위 삽입 레이어를 따른다.
 
         tol: 이 좌표계에서의 곡선 분할 허용오차 (블록 안이면 삽입 배율만큼 작아진다)
         """
@@ -637,11 +705,18 @@ class _Collector:
         if etype in SKIP_TYPES:
             self.skip(etype)
             return []
+        color = self._entity_color(entity)
         if etype == "INSERT":
-            return self.insert_geometry(entity, layer, depth, tol)
-        return [(pts, layer) for pts in self.primitive(entity, tol)]
+            return self.insert_geometry(entity, layer, depth, tol, color)
+        return [(pts, layer, color) for pts in self.primitive(entity, tol)]
 
-    def insert_geometry(self, insert, layer: str, depth: int, tol: float) -> list[tuple[np.ndarray, str]]:
+    def insert_geometry(self, insert, layer: str, depth: int, tol: float,
+                        color: int | None = None) -> list[tuple[np.ndarray, str, int]]:
+        from .fastdxf import BYBLOCK, BYLAYER
+
+        if color is None:
+            color = self._entity_color(insert)
+        ins_rgb = self.layer_rgb.get(layer, 0xFFFFFF) if color == BYLAYER else color
         if depth > self.MAX_DEPTH:
             return []
         try:
@@ -654,21 +729,22 @@ class _Collector:
             out = []
             for ins in inserts:
                 m = _matrix(ins)
-                for pts, lay in geom:
-                    out.append((_transform(pts, m), layer if lay == "0" else lay))
+                for pts, lay, col in geom:
+                    out.append((_transform(pts, m), layer if lay == "0" else lay,
+                                ins_rgb if col == BYBLOCK else col))
             return out
         except Exception:
             self.skip("INSERT(오류)")
             return []
 
-    def block_geometry(self, name: str, depth: int, tol: float) -> list[tuple[np.ndarray, str]]:
+    def block_geometry(self, name: str, depth: int, tol: float) -> list[tuple[np.ndarray, str, int]]:
         key = (name, tol)
         cached = self.block_cache.get(key)
         if cached is not None:
             return cached
         self.block_cache[key] = []  # 자기 참조 블록 방지
         block = self.doc.blocks.get(name)
-        out: list[tuple[np.ndarray, str]] = []
+        out: list[tuple[np.ndarray, str, int]] = []
         if block is not None:
             for entity in block:
                 out.extend(self.entity_geometry(entity, depth, tol))

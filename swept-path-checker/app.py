@@ -275,6 +275,7 @@ class SweptPathApp:
                  ("차체 궤적", COLOR_ENVELOPE, "box"), ("여유폭", COLOR_CLEAR, "dash"),
                  ("바퀴 궤적", COLOR_WHEEL, "line"), ("충돌", COLOR_COLLISION, "circle"),
                  ("여유폭 부족", COLOR_SHORT, "circle")]
+        self._legend_labels = []
         for i, (label, color, kind) in enumerate(items):
             c = tk.Canvas(lg, width=26, height=12, bg="#ffffff", highlightthickness=0)
             if kind == "box":
@@ -284,8 +285,9 @@ class SweptPathApp:
             else:
                 c.create_line(2, 6, 24, 6, fill=color, width=2, dash=(4, 2) if kind == "dash" else ())
             c.grid(row=i // 2, column=(i % 2) * 2, padx=(0, 3), pady=1)
-            tk.Label(lg, text=label, bg="#ffffff", fg=TEXT, font=self.fonts["small"]).grid(
-                row=i // 2, column=(i % 2) * 2 + 1, sticky="w", padx=(0, 10))
+            lbl = tk.Label(lg, text=label, bg="#ffffff", fg=TEXT, font=self.fonts["small"])
+            lbl.grid(row=i // 2, column=(i % 2) * 2 + 1, sticky="w", padx=(0, 10))
+            self._legend_labels.append(lbl)
 
     def _toggle_legend(self, show: bool) -> None:
         if show:
@@ -339,6 +341,9 @@ class SweptPathApp:
         unit_box.bind("<<ComboboxSelected>>", lambda e: self._on_unit_change())
         self.unit_info = tk.StringVar()
         ttk.Label(row, textvariable=self.unit_info, style="CardMuted.TLabel").pack(side=tk.LEFT)
+        self.color_mode = tk.BooleanVar(value=False)
+        ttk.Checkbutton(c1, text="도면 색으로 보기 (장애물 아닌 선은 흐리게)", variable=self.color_mode,
+                        style="Card.TCheckbutton", command=self._on_color_mode).pack(anchor="w", pady=(6, 0))
 
         c2 = card(tab, "장애물 레이어")
         c2.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
@@ -1389,6 +1394,15 @@ class SweptPathApp:
         self.fit_view()
 
     # ---------------- 도면 이미지 ----------------
+    def _on_color_mode(self) -> None:
+        colored = self.color_mode.get()
+        if getattr(self, "_legend_labels", None):
+            self._legend_labels[0].config(text="장애물 선 (도면 색)" if colored else "장애물 선")
+            self._legend_labels[1].config(text="장애물 아님 (흐리게)" if colored else "장애물 아님")
+        if self.drawing is not None and self.color_mode.get() and self.drawing.colors is None:
+            self.set_status("이 도면에는 색 정보가 없어 흑백으로 표시합니다.")
+        self.render_drawing()
+
     def render_drawing(self) -> None:
         """현재 화면 변환으로 도면 이미지를 다시 그린다."""
         if self._render_job is not None:
@@ -1402,7 +1416,7 @@ class SweptPathApp:
         w, h = max(c.winfo_width(), 1), max(c.winfo_height(), 1)
         view = (self.s, self.tx, self.ty)
         if self.renderer.visible_count(w, h, *view) < ASYNC_RENDER_LINES:
-            img = self.renderer.render(w, h, *view, self.obstacle_layers)
+            img = self.renderer.render(w, h, *view, self.obstacle_layers, self.color_mode.get())
             self._dwg_base = (img, view)
             self._show_image(img)
             return
@@ -1412,9 +1426,10 @@ class SweptPathApp:
             return
         self._render_pending = False
         renderer, layers, size = self.renderer, set(self.obstacle_layers), (w, h)
+        colored = self.color_mode.get()
 
         def work():
-            img = renderer.render(size[0], size[1], *view, layers)
+            img = renderer.render(size[0], size[1], *view, layers, colored)
             self._render_q.put((renderer, view, size, img))
 
         self._render_thread = threading.Thread(target=work, daemon=True)
@@ -2217,7 +2232,7 @@ class SweptPathApp:
         cond = dict(getattr(self, "analysis_conditions", {}) or {})
         fn = report.export_pdf if kind == "pdf" else report.export_png
         fn(self.analysis, self.analysis_scenario, path, self.drawing,
-           getattr(self, "analysis_layers", set(self.obstacle_layers)), cond)
+           getattr(self, "analysis_layers", set(self.obstacle_layers)), cond, self.color_mode.get())
 
     def export_report(self) -> None:
         if not self.analysis:
@@ -2241,6 +2256,7 @@ class SweptPathApp:
             "drawing": str(self.drawing.path) if self.drawing else None,
             "unit": self.unit_var.get(),
             "obstacle_layers": sorted(self.obstacle_layers),
+            "drawing_colors": bool(self.color_mode.get()),
             # 프로그램 안에서 지운 선: 같은 도면을 다시 열면 선 번호가 같으므로 구간으로 저장
             "removed_lines": self.drawing.removed_ranges() if self.drawing else [],
             "line_count": len(self.drawing.polylines) if self.drawing else 0,
@@ -2267,6 +2283,8 @@ class SweptPathApp:
                     self.drawing.unit_scale = UNIT_CHOICES[data["unit"]]
                     self._dwg_base = None
                 self.obstacle_layers = set(data.get("obstacle_layers", [])) & set(self.layer_names)
+                self.color_mode.set(bool(data.get("drawing_colors", self.color_mode.get())))
+                self._on_color_mode()
                 if self.drawing and data.get("removed_lines"):
                     if data.get("line_count") == len(self.drawing.polylines):
                         self.drawing.apply_removed_ranges(data["removed_lines"])

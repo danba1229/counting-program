@@ -44,6 +44,7 @@
   - DXF는 빠른 판독기로 직접 읽음. DWG는 GstarCAD가 설치된 PC에서 COM 자동화로 DXF 변환 후 읽음 (`swept_path/gstarcad.py`), 없으면 무료 ODA File Converter
   - 블록, 중첩 블록, 배열 삽입, 해치 경계, 스플라인, 두께 있는 폴리선 지원
   - 단위 자동 인식 (정보가 없으면 선 길이로 mm/m 추정)
+  - 선 색: 읽을 때 폴리라인별 0xRRGGBB(`Drawing.colors`)로 정해 둔다. 블록 안 ByBlock → 삽입 색, 0 레이어 ByLayer → 삽입 레이어 색, 나머지 ByLayer → 자기 레이어 색. 화면 보정(흰색 → 검정, 밝은 색 진하게, 장애물 아님 흐리게)은 `render.display_colors`. 캐시 버전 6부터 색 포함
   - 변환 결과 캐시: 같은 파일을 다시 열면 1초 안쪽
 - **장애물 레이어**
   - 목록에서 선택, 이름 검색, 도면에서 선을 클릭해 켜기/끄기

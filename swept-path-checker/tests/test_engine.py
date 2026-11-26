@@ -465,3 +465,61 @@ def test_contact_vs_clearance_shortfall_and_min_gap():
     assert ok.feasible and ok.min_gap == pytest.approx(0.6, abs=0.01)
     # 가까운 장애물이 없으면 "1.0 m 이상"
     assert run_check(v, sc, []).min_gap is None
+
+
+@pytest.mark.parametrize("engine", ["fast", "ezdxf"])
+def test_drawing_colors_bylayer_byblock_truecolor(tmp_path, engine):
+    """선 색: ByLayer → 레이어 색, 블록 안 ByBlock → 삽입 색, 트루컬러, 0 레이어 → 삽입 레이어 색."""
+    import ezdxf
+
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 6  # m
+    doc.layers.add("벽", color=1)  # 빨강
+    doc.layers.add("기둥", color=5)  # 파랑
+    msp = doc.modelspace()
+    msp.add_line((0, 0), (10, 0), dxfattribs={"layer": "벽"})  # ByLayer → 빨강
+    msp.add_line((0, 1), (10, 1), dxfattribs={"layer": "벽", "color": 3})  # 초록
+    ln = msp.add_line((0, 2), (10, 2), dxfattribs={"layer": "벽"})
+    ln.rgb = (0x12, 0x34, 0x56)  # 트루컬러
+    blk = doc.blocks.new("P")
+    blk.add_circle((0, 0), 0.5, dxfattribs={"layer": "0"})  # 0 레이어 ByLayer → 삽입 레이어 색
+    blk.add_line((-1, 0), (1, 0), dxfattribs={"layer": "0", "color": 0})  # ByBlock → 삽입 색
+    msp.add_blockref("P", (20, 0), dxfattribs={"layer": "기둥", "color": 2})  # 노랑으로 삽입
+    msp.add_blockref("P", (30, 0), dxfattribs={"layer": "기둥"})  # ByLayer 로 삽입 → 파랑
+    path = tmp_path / "colors.dxf"
+    doc.saveas(path)
+
+    d = load_drawing(path, use_cache=False, engine=engine)
+    assert d.colors is not None and len(d.colors) == len(d.layer_index)
+    got = sorted((lay, int(c)) for lay, c in zip(d.layers, d.colors.tolist()))
+    red, green, blue, yellow = 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00
+    assert got == sorted([
+        ("벽", red), ("벽", green), ("벽", 0x123456),
+        ("기둥", blue), ("기둥", yellow),  # 노랑 삽입: 원(0 레이어 ByLayer → 기둥 파랑), 선(ByBlock → 노랑)
+        ("기둥", blue), ("기둥", blue),  # ByLayer 삽입: 둘 다 파랑
+    ])
+
+
+def test_color_rendering_and_cache(sample, tmp_path):
+    from swept_path.drawing import cached_drawing
+    from swept_path.render import DrawingRenderer, display_colors
+
+    d = load_drawing(sample, cache_dir=tmp_path)
+    assert d.colors is not None
+    again = cached_drawing(sample, cache_dir=tmp_path)
+    assert again is not None and np.array_equal(again.colors, d.colors)
+    # 흰색(7번)은 흰 배경에서 진한 색, 장애물 아닌 선은 흐리게
+    out = display_colors(np.array([0xFFFFFF, 0xFFFF00, 0xFF0000, 0xFF0000]), np.array([True, True, True, False]))
+    assert out[0] == 0x202020
+    assert (out[1] >> 16) < 0xFF  # 노랑은 진하게
+    assert out[2] == 0xFF0000
+    assert out[3] != 0xFF0000 and (out[3] & 0xFF) > 0x80  # 흐리게 (흰색 쪽)
+    x0, y0, x1, y1 = d.bounds_m()
+    s = 400 / max(x1 - x0, y1 - y0)
+    r = DrawingRenderer(d)
+    bw = r.render(400, 300, s, -x0 * s, y1 * s, d.default_obstacle_layers(), False)
+    co = r.render(400, 300, s, -x0 * s, y1 * s, d.default_obstacle_layers(), True)
+    def ncolors(img):
+        return len(np.unique(np.asarray(img).reshape(-1, 3), axis=0))
+
+    assert ncolors(co) > ncolors(bw)

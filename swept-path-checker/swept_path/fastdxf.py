@@ -27,7 +27,35 @@ NO_GEOMETRY = {
 }
 
 
-_READ_SECTIONS = (b"", b"BLOCKS", b"ENTITIES")
+_READ_SECTIONS = (b"", b"TABLES", b"BLOCKS", b"ENTITIES")
+
+# 색 코드 (폴리라인별 int32): 0 이상이면 0xRRGGBB, 아래 두 값은 나중에 정해지는 색
+BYLAYER = -1
+BYBLOCK = -2
+
+
+def _aci_table() -> list[int]:
+    try:
+        from ezdxf.colors import DXF_DEFAULT_COLORS
+
+        return list(DXF_DEFAULT_COLORS)
+    except Exception:  # pragma: no cover
+        return [0xFFFFFF] * 256
+
+
+ACI_RGB = _aci_table()
+
+
+def color_code(aci: int | None, true_color: int | None) -> int:
+    """DXF 색 (62: 색 번호, 420: 트루컬러) → 색 코드."""
+    if true_color is not None:
+        return int(true_color) & 0xFFFFFF
+    if aci is None or aci == 256:
+        return BYLAYER
+    if aci == 0:
+        return BYBLOCK
+    aci = abs(aci)  # 레이어 표의 음수 = 꺼진 레이어
+    return ACI_RGB[aci] if 0 < aci < 256 else BYLAYER
 
 
 class FastDxfUnsupported(Exception):
@@ -67,6 +95,12 @@ class Parsed:
         self.insunits = 0
         self.encoding = "cp949"
         self.skipped: dict[str, int] = {}
+        self.layer_color: dict[int, int] = {}  # 레이어 번호 → 0xRRGGBB (레이어 표)
+
+    def layer_rgb(self) -> np.ndarray:
+        """레이어 번호 순서의 레이어 색 (표에 없으면 흰색 = 7번)."""
+        return np.array([self.layer_color.get(i, 0xFFFFFF) for i in range(len(self.layer_names))],
+                        dtype=np.int32)
 
     def layer_id(self, raw: bytes) -> int:
         i = self.layer_ids.get(raw)
@@ -142,6 +176,21 @@ def parse_file(path: str | Path, skip_types: set[str], progress=None) -> Parsed:
             section = b""
             target = None
             return
+        if section == b"TABLES":
+            if etype == b"LAYER" and tags:
+                name = None
+                aci = tc = None
+                for code, v in tags:
+                    if code == 2 and name is None:
+                        name = v.strip()
+                    elif code == 62 and aci is None:
+                        aci = int(v)
+                    elif code == 420 and tc is None:
+                        tc = int(v)
+                if name:
+                    rgb = color_code(aci if aci not in (None, 0, 256) else 7, tc)
+                    out.layer_color[layer_id(name)] = rgb if rgb >= 0 else 0xFFFFFF
+            return
         if section == b"BLOCKS":
             if etype == b"BLOCK":
                 name, bx, by = b"", 0.0, 0.0
@@ -171,6 +220,7 @@ def parse_file(path: str | Path, skip_types: set[str], progress=None) -> Parsed:
         if etype == b"LINE":
             lay = zero_raw
             x1 = y1 = x2 = y2 = 0.0
+            aci = tc = None
             for code, v in tags:
                 if code == 10:
                     x1 = float(v)
@@ -182,9 +232,13 @@ def parse_file(path: str | Path, skip_types: set[str], progress=None) -> Parsed:
                     y2 = float(v)
                 elif code == 8:
                     lay = v
+                elif code == 62:
+                    aci = int(v)
+                elif code == 420:
+                    tc = int(v)
                 elif code == 67 and int(v) == 1:
                     return  # 종이공간
-            target.append(("L", layer_id(lay), x1, y1, x2, y2))
+            target.append(("L", layer_id(lay), x1, y1, x2, y2, color_code(aci, tc)))
             return
         if etype == b"LWPOLYLINE":
             lay = zero_raw
@@ -194,6 +248,7 @@ def parse_file(path: str | Path, skip_types: set[str], progress=None) -> Parsed:
             wide = False
             elev = 0.0
             ext = None
+            aci = tc = None
             for code, v in tags:
                 if code == 10:
                     xs.append(float(v))
@@ -209,6 +264,10 @@ def parse_file(path: str | Path, skip_types: set[str], progress=None) -> Parsed:
                     lay = v
                 elif code == 70:
                     closed = bool(int(v) & 1)
+                elif code == 62:
+                    aci = int(v)
+                elif code == 420:
+                    tc = int(v)
                 elif code == 43 or code == 40 or code == 41:
                     if float(v):
                         wide = True
@@ -221,17 +280,18 @@ def parse_file(path: str | Path, skip_types: set[str], progress=None) -> Parsed:
                 elif code == 67 and int(v) == 1:
                     return
             if wide:  # 두께 있는 폴리선은 띠 모양 테두리로 읽어야 하므로 ezdxf 로
-                target.append(("F", layer_id(lay), text_of(etype, tags), None))
+                target.append(("F", layer_id(lay), text_of(etype, tags), None, color_code(aci, tc)))
             elif len(xs) >= 4 and len(xs) % 2 == 0:
                 if ext is not None and ext[0] == 0.0 and ext[1] == 0.0 and ext[2] == 1.0:
                     ext = None
-                target.append(("P", layer_id(lay), xs, closed, bulges, ext, elev))
+                target.append(("P", layer_id(lay), xs, closed, bulges, ext, elev, color_code(aci, tc)))
             return
         if etype == b"ARC" or etype == b"CIRCLE":
             lay = zero_raw
             cx = cy = cz = r = 0.0
             a0, a1 = 0.0, 360.0
             ext = None
+            aci = tc = None
             for code, v in tags:
                 if code == 10:
                     cx = float(v)
@@ -247,6 +307,10 @@ def parse_file(path: str | Path, skip_types: set[str], progress=None) -> Parsed:
                     a1 = float(v)
                 elif code == 8:
                     lay = v
+                elif code == 62:
+                    aci = int(v)
+                elif code == 420:
+                    tc = int(v)
                 elif code == 210 or code == 220 or code == 230:
                     if ext is None:
                         ext = [0.0, 0.0, 1.0]
@@ -258,7 +322,7 @@ def parse_file(path: str | Path, skip_types: set[str], progress=None) -> Parsed:
                     ext = None
                 full = etype == b"CIRCLE"
                 target.append(("A", layer_id(lay), cx, cy, r, 0.0 if full else a0, 360.0 if full else a1,
-                               full, ext, cz))
+                               full, ext, cz, color_code(aci, tc)))
             return
         if etype == b"INSERT":
             lay = zero_raw
@@ -268,6 +332,7 @@ def parse_file(path: str | Path, skip_types: set[str], progress=None) -> Parsed:
             ncol = nrow = 1
             dcol = drow = 0.0
             ext = None
+            aci = tc = None
             for code, v in tags:
                 if code == 2:
                     name = v
@@ -293,6 +358,10 @@ def parse_file(path: str | Path, skip_types: set[str], progress=None) -> Parsed:
                     drow = float(v)
                 elif code == 8:
                     lay = v
+                elif code == 62:
+                    aci = int(v)
+                elif code == 420:
+                    tc = int(v)
                 elif code == 210 or code == 220 or code == 230:
                     if ext is None:
                         ext = [0.0, 0.0, 1.0]
@@ -302,7 +371,7 @@ def parse_file(path: str | Path, skip_types: set[str], progress=None) -> Parsed:
             if ext is not None and ext[0] == 0.0 and ext[1] == 0.0 and ext[2] == 1.0:
                 ext = None
             target.append(("I", layer_id(lay), _decode(name, out.encoding).lower(), ix, iy, iz, sx, sy, rot,
-                           ncol, nrow, dcol, drow, ext))
+                           ncol, nrow, dcol, drow, ext, color_code(aci, tc)))
             return
         if etype == b"SPLINE":
             lay = zero_raw
@@ -310,6 +379,7 @@ def parse_file(path: str | Path, skip_types: set[str], progress=None) -> Parsed:
             knots: list[float] = []
             ctrl: list[float] = []
             weights: list[float] = []
+            aci = tc = None
             for code, v in tags:
                 if code == 10 or code == 20:
                     ctrl.append(float(v))
@@ -321,14 +391,18 @@ def parse_file(path: str | Path, skip_types: set[str], progress=None) -> Parsed:
                     deg = int(v)
                 elif code == 8:
                     lay = v
+                elif code == 62:
+                    aci = int(v)
+                elif code == 420:
+                    tc = int(v)
                 elif code == 67 and int(v) == 1:
                     return
             n = len(ctrl) // 2
             if n > deg >= 1 and len(ctrl) % 2 == 0 and len(knots) == n + deg + 1 \
                     and (not weights or len(weights) == n):
-                target.append(("S", layer_id(lay), deg, knots, ctrl, weights or None))
+                target.append(("S", layer_id(lay), deg, knots, ctrl, weights or None, color_code(aci, tc)))
             else:  # 맞춤점만 있는 스플라인 등은 ezdxf 로
-                target.append(("F", layer_id(lay), text_of(etype, tags), None))
+                target.append(("F", layer_id(lay), text_of(etype, tags), None, color_code(aci, tc)))
             return
         if etype == b"VERTEX":
             if cur_poly is not None:
@@ -343,13 +417,18 @@ def parse_file(path: str | Path, skip_types: set[str], progress=None) -> Parsed:
             return
         # 그 밖의 객체: ezdxf 로 변환하도록 원문을 남긴다
         lay = zero_raw
+        aci = tc = None
         for code, v in tags:
             if code == 8:
                 lay = v
+            elif code == 62 and aci is None:
+                aci = int(v)
+            elif code == 420 and tc is None:
+                tc = int(v)
             elif code == 67 and int(v) == 1:
                 return
         verts = [] if etype == b"POLYLINE" else None
-        target.append(("F", layer_id(lay), text_of(etype, tags), verts))
+        target.append(("F", layer_id(lay), text_of(etype, tags), verts, color_code(aci, tc)))
         if verts is not None:
             cur_poly = verts
 
@@ -488,23 +567,28 @@ class Converter:
         self.fallback = fallback
         self.max_depth = max_depth
         self.cache: dict[tuple[str, float], tuple] = {}
-        self.empty = (np.zeros((0, 2)), np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int32))
+        self.empty = (np.zeros((0, 2)), np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int32),
+                      np.zeros(0, dtype=np.int32))
+        self.layer_rgb = parsed.layer_rgb()
 
     def records(self, recs: list, tol: float, depth: int, progress=None):
-        """기록 목록 → (점 배열, 폴리라인별 점 수, 폴리라인별 레이어 번호)"""
+        """기록 목록 → (점 배열, 폴리라인별 점 수, 폴리라인별 레이어 번호, 폴리라인별 색 코드)"""
         v_chunks: list[np.ndarray] = []
         n_chunks: list[np.ndarray] = []
         l_chunks: list[np.ndarray] = []
+        c_chunks: list[np.ndarray] = []
 
         lines = [r for r in recs if r[0] == "L"]
         if lines:
             v_chunks.append(np.array([r[2:6] for r in lines], dtype=float).reshape(-1, 2))
             n_chunks.append(np.full(len(lines), 2, dtype=np.int64))
             l_chunks.append(np.array([r[1] for r in lines], dtype=np.int32))
+            c_chunks.append(np.array([r[6] for r in lines], dtype=np.int32))
         del lines
 
         s_verts: list[np.ndarray] = []  # 낱개 폴리라인
         s_layers: list[int] = []
+        s_colors: list[int] = []
         total = len(recs)
         for k, r in enumerate(recs):
             kind = r[0]
@@ -513,7 +597,7 @@ class Converter:
             if progress and k % 20000 == 0 and k:
                 progress(f"객체 변환 중... {100 * k // total}%")
             if kind == "P":
-                _, lay, xs, closed, bulges, ext, elev = r
+                _, lay, xs, closed, bulges, ext, elev, col = r
                 pts = np.array(xs, dtype=float).reshape(-1, 2)
                 if closed:
                     pts = np.concatenate([pts, pts[:1]])  # 마지막 점의 bulge 는 닫는 구간에 적용됨
@@ -524,8 +608,9 @@ class Converter:
                     pts = pts @ a + elev * uz
                 s_verts.append(pts)
                 s_layers.append(lay)
+                s_colors.append(col)
             elif kind == "A":
-                _, lay, cx, cy, rad, a0, a1, full, ext, cz = r
+                _, lay, cx, cy, rad, a0, a1, full, ext, cz, col = r
                 span = 360.0 if full else ((a1 - a0) % 360.0 or 360.0)
                 pts = _arc_points(cx, cy, rad, math.radians(a0), math.radians(span), tol)
                 if ext is not None:
@@ -533,28 +618,34 @@ class Converter:
                     pts = pts @ a + cz * uz
                 s_verts.append(pts)
                 s_layers.append(lay)
+                s_colors.append(col)
             elif kind == "S":
-                _, lay, deg, knots, ctrl, weights = r
+                _, lay, deg, knots, ctrl, weights, col = r
                 s_verts.append(_spline_points(deg, knots, ctrl, weights, tol))
                 s_layers.append(lay)
+                s_colors.append(col)
             elif kind == "I":
                 got = self.insert(r, tol, depth)
                 if got is not None:
                     v_chunks.append(got[0])
                     n_chunks.append(got[1])
                     l_chunks.append(got[2])
+                    c_chunks.append(got[3])
             elif kind == "F":
-                _, lay, text, vtexts = r
+                _, lay, text, vtexts, col = r
                 for pts in self.fallback(text, vtexts, tol):
                     s_verts.append(pts)
                     s_layers.append(lay)
+                    s_colors.append(col)
         if s_verts:
             v_chunks.append(np.concatenate(s_verts))
             n_chunks.append(np.array([len(p) for p in s_verts], dtype=np.int64))
             l_chunks.append(np.array(s_layers, dtype=np.int32))
+            c_chunks.append(np.array(s_colors, dtype=np.int32))
         if not v_chunks:
             return self.empty
-        return np.concatenate(v_chunks), np.concatenate(n_chunks), np.concatenate(l_chunks)
+        return (np.concatenate(v_chunks), np.concatenate(n_chunks), np.concatenate(l_chunks),
+                np.concatenate(c_chunks))
 
     def block(self, name: str, tol: float, depth: int):
         key = (name, tol)
@@ -566,19 +657,19 @@ class Converter:
         if blk is None or depth > self.max_depth:
             return self.empty
         bx, by, recs = blk
-        verts, counts, layers = self.records(recs, tol, depth)
+        verts, counts, layers, colors = self.records(recs, tol, depth)
         if bx or by:
             verts = verts - (bx, by)
-        got = (verts, counts, layers)
+        got = (verts, counts, layers, colors)
         self.cache[key] = got
         return got
 
     def insert(self, r, tol: float, depth: int):
-        _, lay, name, ix, iy, iz, sx, sy, rot, ncol, nrow, dcol, drow, ext = r
+        _, lay, name, ix, iy, iz, sx, sy, rot, ncol, nrow, dcol, drow, ext, icol = r
         scale = max(abs(sx), abs(sy), 1e-9)
         # 크게 확대해 넣는 블록은 블록 좌표에서 더 촘촘히 나눠야 결과가 매끈하다
         child_tol = 2.0 ** math.floor(math.log2(tol / scale))
-        verts, counts, layers = self.block(name, child_tol, depth + 1)
+        verts, counts, layers, colors = self.block(name, child_tol, depth + 1)
         if not len(counts):
             return None
         c, s = math.cos(math.radians(rot)), math.sin(math.radians(rot))
@@ -597,9 +688,16 @@ class Converter:
                     pts = pts @ a + iz * uz
                 outs.append(pts)
         lay_out = np.where(layers == 0, lay, layers).astype(np.int32)  # 블록 안 0 레이어 → 삽입 레이어
+        # 색: 블록 안 ByBlock → 삽입 객체의 색 (삽입 색이 ByLayer 면 삽입 레이어 색).
+        #     블록 안 0 레이어의 ByLayer 는 위에서 삽입 레이어로 바뀌었으므로 마지막 단계에서 그 레이어 색이 된다.
+        ins_rgb = icol
+        if icol == BYLAYER:
+            ins_rgb = int(self.layer_rgb[lay]) if lay < len(self.layer_rgb) else 0xFFFFFF
+        col_out = np.where(colors == BYBLOCK, ins_rgb, colors).astype(np.int32)
         if len(outs) == 1:
-            return outs[0], counts, lay_out
-        return np.concatenate(outs), np.tile(counts, len(outs)), np.tile(lay_out, len(outs))
+            return outs[0], counts, lay_out, col_out
+        return (np.concatenate(outs), np.tile(counts, len(outs)), np.tile(lay_out, len(outs)),
+                np.tile(col_out, len(outs)))
 
 
 def guess_scale(parsed: Parsed) -> float:
