@@ -523,3 +523,23 @@ def test_color_rendering_and_cache(sample, tmp_path):
         return len(np.unique(np.asarray(img).reshape(-1, 3), axis=0))
 
     assert ncolors(co) > ncolors(bw)
+
+
+def test_report_figure_keeps_removed_lines(sample):
+    """지운 선은 화면·충돌 검사에서는 빠지지만 보고서 그림(PNG/PDF)에는 원래대로 그린다."""
+    from swept_path.render import DrawingRenderer
+    from swept_path.report import render_figure
+
+    d = load_drawing(sample)
+    obs = d.default_obstacle_layers()
+    sc = Scenario(18.0, 3.5, 0.0, [Waypoint(30, 3.5), Waypoint(36.5, 10), Waypoint(36.5, 32, FORWARD, math.pi / 2)])
+    a = run_check(VEHICLES["passenger"], sc, d.polylines_m(obs))
+    before = np.asarray(render_figure(a, sc, (900, 700), d, obs))
+    x0, y0, x1, y1 = d.bounds_m()
+    s = 400 / max(x1 - x0, y1 - y0)
+    screen_before = np.asarray(DrawingRenderer(d).render(400, 300, s, -x0 * s, y1 * s, obs))
+    d.set_removed(d.layer_lines("기둥"))
+    after = np.asarray(render_figure(a, sc, (900, 700), d, obs))
+    screen_after = np.asarray(DrawingRenderer(d).render(400, 300, s, -x0 * s, y1 * s, obs))
+    assert np.array_equal(before, after)  # 보고서 그림: 지운 기둥도 그대로
+    assert not np.array_equal(screen_before, screen_after)  # 화면: 지운 기둥은 빠짐

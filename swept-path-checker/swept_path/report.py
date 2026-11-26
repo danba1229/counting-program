@@ -117,7 +117,9 @@ def render_figure(analysis: Analysis, scenario: Scenario, size: tuple[int, int],
         return list(zip((a[:, 0] * s + tx).tolist(), (-a[:, 1] * s + ty).tolist()))
 
     if drawing is not None:
-        img = DrawingRenderer(drawing).render(w, h, s, tx, ty, obstacle_layers or set(), use_colors)
+        # 보고서 그림에는 프로그램 안에서 지운 선도 원래 도면대로 그린다.
+        img = DrawingRenderer(drawing).render(w, h, s, tx, ty, obstacle_layers or set(), use_colors,
+                                              include_removed=True)
     else:
         img = Image.new("RGB", (w, h), (255, 255, 255))
     lw = max(int(round(2 * line_scale)), 1)

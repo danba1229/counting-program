@@ -23,7 +23,7 @@ class DrawingRenderer:
         if drawing.bboxes is None:
             drawing.build_index()
 
-    def _visible(self, width, height, s, tx, ty) -> np.ndarray:
+    def _visible(self, width, height, s, tx, ty, include_removed: bool = False) -> np.ndarray:
         d = self.d
         k = s * d.unit_scale
         vx0, vx1 = (-2 - tx) / k, (width + 2 - tx) / k
@@ -31,7 +31,7 @@ class DrawingRenderer:
         bb = d.bboxes
         vis = (bb[:, 2] >= vx0) & (bb[:, 0] <= vx1) & (bb[:, 3] >= vy0) & (bb[:, 1] <= vy1)
         removed = d.removed  # 한 번만 읽는다 (다른 스레드에서 교체될 수 있음)
-        if removed is not None and len(removed) == len(vis):
+        if not include_removed and removed is not None and len(removed) == len(vis):
             vis &= ~removed
         return vis
 
@@ -41,10 +41,12 @@ class DrawingRenderer:
         return int(np.count_nonzero(self._visible(width, height, s, tx, ty)))
 
     def render(self, width: int, height: int, s: float, tx: float, ty: float,
-               obstacle_layers: set[str], use_colors: bool = False) -> Image.Image:
+               obstacle_layers: set[str], use_colors: bool = False,
+               include_removed: bool = False) -> Image.Image:
         """화면 변환 canvas = (x*s + tx, -y*s + ty) [x, y 는 m] 로 width x height 이미지 생성.
 
         use_colors: 도면 색으로 그린다 (아니면 장애물 = 검정, 그 밖 = 회색).
+        include_removed: 프로그램 안에서 지운 선도 원래대로 그린다 (보고서 그림용).
         """
         width, height = max(int(width), 1), max(int(height), 1)
         img = Image.new("RGB", (width, height), COLOR_BG)
@@ -53,7 +55,7 @@ class DrawingRenderer:
             return img
         k = s * d.unit_scale  # 도면 단위 → 화면 px
         bb = d.bboxes
-        idx = np.nonzero(self._visible(width, height, s, tx, ty))[0]
+        idx = np.nonzero(self._visible(width, height, s, tx, ty, include_removed))[0]
         if len(idx) == 0:
             return img
 
