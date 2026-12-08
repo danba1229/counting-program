@@ -31,11 +31,42 @@ def _geoms(geom):
     return list(getattr(geom, "geoms", [geom]))
 
 
+def crop_modelspace(doc, bounds_m: tuple[float, float, float, float], unit_scale: float) -> tuple[int, int]:
+    """모델공간에서 범위(m)에 걸치지 않는 객체를 뺀다. 범위에 걸친 객체는 자르지 않고 통째로 남긴다.
+
+    돌려주는 값: (남긴 객체 수, 뺀 객체 수)
+    """
+    from ezdxf import bbox
+
+    k = 1.0 / unit_scale
+    x0, y0, x1, y1 = (v * k for v in bounds_m)
+    x0, x1 = min(x0, x1), max(x0, x1)
+    y0, y1 = min(y0, y1), max(y0, y1)
+    msp = doc.modelspace()
+    entities = list(msp)
+    cache = bbox.Cache()
+    kept = dropped = 0
+    for e, box in zip(entities, bbox.multi_flat(entities, fast=True, cache=cache)):
+        inside = False
+        if box.has_data:
+            (ex0, ey0, _), (ex1, ey1, _) = box.extmin, box.extmax
+            inside = ex1 >= x0 and ex0 <= x1 and ey1 >= y0 and ey0 <= y1
+        if inside:
+            kept += 1
+        else:
+            e.destroy()
+            dropped += 1
+    msp.purge()
+    return kept, dropped
+
+
 def export_dxf(analysis: Analysis, scenario: Scenario, out_path: str | Path,
-               unit_scale: float = 1.0, base_drawing: str | Path | None = None) -> Path:
+               unit_scale: float = 1.0, base_drawing: str | Path | None = None,
+               clip_bounds: tuple[float, float, float, float] | None = None) -> Path:
     """결과를 DXF로 저장. base_drawing 을 주면 원본 도면에 결과 레이어를 추가한 사본을 만든다.
 
     unit_scale: 도면 단위 → m 환산계수 (mm 도면이면 0.001)
+    clip_bounds: (x0, y0, x1, y1) m. 원본 도면에서 이 범위에 걸친 객체만 남긴다.
     """
     import ezdxf
 
@@ -44,6 +75,8 @@ def export_dxf(analysis: Analysis, scenario: Scenario, out_path: str | Path,
     out_path = Path(out_path)
     if base_drawing:
         doc = read_document(Path(base_drawing))
+        if clip_bounds is not None:
+            crop_modelspace(doc, clip_bounds, unit_scale)
     else:
         doc = ezdxf.new("R2010", setup=True)
         doc.header["$INSUNITS"] = {0.001: 4, 0.01: 5, 1.0: 6}.get(unit_scale, 0)

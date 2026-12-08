@@ -50,6 +50,27 @@ else:
     APP_DIR = Path(__file__).resolve().parent
     RESOURCE_DIR = APP_DIR
 USER_VEHICLE_FILE = APP_DIR / "user_vehicles.json"
+SETTINGS_FILE = APP_DIR / "user_settings.json"  # 화면 설정 (도면 색 보기 등)
+
+
+def load_settings() -> dict:
+    try:
+        import json
+
+        return json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_settings(**values) -> None:
+    try:
+        import json
+
+        data = load_settings()
+        data.update(values)
+        SETTINGS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError:
+        pass  # 설정 저장은 있으면 좋은 것일 뿐
 SAMPLE_DRAWING = RESOURCE_DIR / "samples" / "sample_parking.dxf"
 
 COLOR_OBSTACLE = "#202020"
@@ -74,6 +95,9 @@ ASYNC_RENDER_LINES = 30000  # 화면에 보이는 선이 이보다 많으면 백
 
 TOOL_START, TOOL_WAYPOINT, TOOL_DEST, TOOL_PAN = "start", "waypoint", "dest", "pan"
 TOOL_PICK = "pick"  # 도면의 선을 클릭해 장애물 레이어 켜기/끄기
+TOOL_RANGE = "range"  # 저장 범위 사각형 그리기 (도구 막대에는 없음, 결과 탭 버튼으로 시작)
+RANGE_AUTO, RANGE_VIEW, RANGE_CUSTOM = "자동 (궤적 주변)", "현재 화면", "직접 지정"
+COLOR_RANGE = "#0ea5e9"
 TOOL_ERASE = "erase"  # 도면의 선을 프로그램 안에서 지우기 (원본 파일은 그대로)
 PICK_PX = 8  # 선 고르기 거리 (화면 px)
 PICK_HIGHLIGHT_MAX = 4000  # 강조 표시할 같은 레이어 선 최대 개수
@@ -227,6 +251,7 @@ class SweptPathApp:
         TOOL_DEST: "목적지: 클릭하거나, 누른 채 끌어서 도착 방향까지 지정하세요.",
         TOOL_PAN: "화면 이동: 끌어서 이동, 휠로 확대·축소. (다른 도구에서도 휠 버튼·오른쪽 버튼으로 이동)",
         TOOL_PICK: "레이어 고르기: 선 위에 마우스를 올리면 같은 레이어가 주황색으로 표시됩니다. 클릭 = 장애물 켜기/끄기",
+        TOOL_RANGE: "저장 범위: 도면에서 끌어서 사각형을 그리세요. 그림·PDF·원본+결과 DXF 저장에 쓰입니다. (Esc: 취소)",
         TOOL_ERASE: "선 지우기: 클릭 = 선 1개, Shift+클릭 = 그 레이어 전체, 끌기 = 사각형 안에 완전히 들어간 선. "
                     "원본 도면은 바뀌지 않으며 Ctrl+Z로 되돌립니다.",
     }
@@ -288,6 +313,9 @@ class SweptPathApp:
             lbl = tk.Label(lg, text=label, bg="#ffffff", fg=TEXT, font=self.fonts["small"])
             lbl.grid(row=i // 2, column=(i % 2) * 2 + 1, sticky="w", padx=(0, 10))
             self._legend_labels.append(lbl)
+        if self.color_mode.get():  # 시작할 때 도면 색 보기가 켜져 있으면 범례 문구도 맞춘다
+            self._legend_labels[0].config(text="장애물 선 (도면 색)")
+            self._legend_labels[1].config(text="장애물 아님 (흐리게)")
 
     def _toggle_legend(self, show: bool) -> None:
         if show:
@@ -341,7 +369,8 @@ class SweptPathApp:
         unit_box.bind("<<ComboboxSelected>>", lambda e: self._on_unit_change())
         self.unit_info = tk.StringVar()
         ttk.Label(row, textvariable=self.unit_info, style="CardMuted.TLabel").pack(side=tk.LEFT)
-        self.color_mode = tk.BooleanVar(value=False)
+        # 기본은 도면 색으로 보기. 마지막에 고른 값을 기억한다.
+        self.color_mode = tk.BooleanVar(value=bool(load_settings().get("drawing_colors", True)))
         ttk.Checkbutton(c1, text="도면 색으로 보기 (장애물 아닌 선은 흐리게)", variable=self.color_mode,
                         style="Card.TCheckbutton", command=self._on_color_mode).pack(anchor="w", pady=(6, 0))
 
@@ -494,6 +523,20 @@ class SweptPathApp:
             side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 2))
         ttk.Button(eb2, text="🖼 그림 저장 (PNG)", command=lambda: self.export_figure_report("png")).pack(
             side=tk.LEFT, fill=tk.X, expand=True, padx=(2, 0))
+        # 저장 범위 (그림·PDF 1쪽·원본+결과 DXF)
+        rb = ttk.Frame(tab)
+        rb.pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 0))
+        ttk.Label(rb, text="저장 범위").pack(side=tk.LEFT)
+        self.range_mode = tk.StringVar(value=RANGE_AUTO)
+        rbox = ttk.Combobox(rb, textvariable=self.range_mode, values=[RANGE_AUTO, RANGE_VIEW, RANGE_CUSTOM],
+                            width=13, state="readonly")
+        rbox.pack(side=tk.LEFT, padx=4)
+        rbox.bind("<<ComboboxSelected>>", lambda e: self._on_range_mode())
+        ttk.Button(rb, text="✎ 범위 그리기", style="Small.TButton", command=self.start_range_mode).pack(
+            side=tk.LEFT)
+        self.range_info = tk.StringVar(value="")
+        ttk.Label(rb, textvariable=self.range_info, foreground=MUTED).pack(side=tk.LEFT, padx=6)
+        self.export_range: tuple[float, float, float, float] | None = None
 
         c3 = card(tab, "화면 표시", pad=8)
         c3.pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 0))
@@ -505,12 +548,13 @@ class SweptPathApp:
             "wheels": tk.BooleanVar(value=True),
             "corners": tk.BooleanVar(value=False),
             "snapshots": tk.BooleanVar(value=True),
+            "path": tk.BooleanVar(value=True),
         }
         labels = {"envelope": "차체 궤적", "clearance": "여유폭 외곽", "wheels": "바퀴 궤적",
-                  "corners": "모서리 궤적", "snapshots": "차량 윤곽"}
+                  "corners": "모서리 궤적", "snapshots": "차량 윤곽", "path": "경로·경유점"}
         for i, (k, var) in enumerate(self.show_vars.items()):
             ttk.Checkbutton(show, text=labels[k], variable=var, style="Card.TCheckbutton",
-                            command=self.draw_results).grid(row=i // 3, column=i % 3, sticky="w", padx=(0, 10))
+                            command=self._on_show_change).grid(row=i // 3, column=i % 3, sticky="w", padx=(0, 10))
         srow = ttk.Frame(c3, style="Inner.TFrame")
         srow.pack(fill=tk.X, pady=(6, 0))
         ttk.Label(srow, text="차량 위치", style="Card.TLabel").pack(side=tk.LEFT)
@@ -618,6 +662,7 @@ class SweptPathApp:
         c.bind("<Configure>", lambda e: (self._update_hud(), self.schedule_render(preview=False)))
         self.root.bind("<Delete>", lambda e: self.delete_selected_point())
         self.root.bind("<Escape>", lambda e: self._cancel_drag())
+        self.root.bind("<Escape>", lambda e: self._cancel_range(), add="+")
         self.root.bind("<Control-z>", lambda e: self.undo())
         self.root.bind("<Control-o>", lambda e: self.open_drawing())
         self.root.bind("<Control-s>", lambda e: self.save_project())
@@ -1076,6 +1121,9 @@ class SweptPathApp:
 
     def _on_press(self, e) -> None:
         tool = self.tool_var.get()
+        if tool == TOOL_RANGE:
+            self._drag = (TOOL_RANGE, e.x, e.y)
+            return
         if tool == TOOL_PAN:
             self._pan_start(e)
             return
@@ -1121,6 +1169,15 @@ class SweptPathApp:
             return
         if not self._drag:
             return
+        if self._drag[0] == TOOL_RANGE:
+            _t, px, py = self._drag
+            self.canvas.delete("rubber")
+            self.canvas.create_rectangle(px, py, e.x, e.y, outline=COLOR_RANGE, dash=(6, 3), width=2,
+                                         fill="", tags=("rubber",))
+            x0, y0 = self.c2w(px, py)
+            x1, y1 = self.c2w(e.x, e.y)
+            self.coord_var.set(f"저장 범위 {abs(x1 - x0):,.1f} × {abs(y1 - y0):,.1f} m")
+            return
         if self._drag[0] == TOOL_ERASE:
             px, py = self._drag[3], self._drag[4]
             self.canvas.delete("rubber")
@@ -1152,6 +1209,19 @@ class SweptPathApp:
             self.draw_path()
             return
         if not self._drag:
+            return
+        if self._drag[0] == TOOL_RANGE:
+            _t, px, py = self._drag
+            self._drag = None
+            self.canvas.delete("rubber")
+            if abs(e.x - px) > 5 and abs(e.y - py) > 5:
+                x0, y0 = self.c2w(px, py)
+                x1, y1 = self.c2w(e.x, e.y)
+                self.export_range = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+                self.range_mode.set(RANGE_CUSTOM)
+                self._on_range_mode()
+                self.set_status("저장 범위를 정했습니다. 그림·PDF·원본+결과 DXF 저장에 적용됩니다.")
+            self.tool_var.set(getattr(self, "_tool_before_range", TOOL_PAN))
             return
         if self._drag[0] == TOOL_ERASE:
             _tool, _x, _y, px, py, shift = self._drag
@@ -1394,8 +1464,72 @@ class SweptPathApp:
         self.fit_view()
 
     # ---------------- 도면 이미지 ----------------
-    def _on_color_mode(self) -> None:
+    # ---------------- 화면 표시 / 저장 범위 ----------------
+    def _path_hidden(self) -> bool:
+        """결과가 있을 때 '경로·경유점' 표시를 끄면 경로 선과 경유점을 숨긴다."""
+        sv = getattr(self, "show_vars", None)
+        return bool(self.analysis is not None and sv and not sv["path"].get())
+
+    def _on_show_change(self) -> None:
+        self.draw_path()
+        self.draw_results()
+
+    def _show_options(self) -> dict:
+        return {k: bool(v.get()) for k, v in self.show_vars.items()}
+
+    def _cancel_range(self) -> None:
+        if self.tool_var.get() == TOOL_RANGE:
+            self._drag = None
+            self.canvas.delete("rubber")
+            self.tool_var.set(getattr(self, "_tool_before_range", TOOL_PAN))
+            self.set_status("저장 범위 지정을 취소했습니다.")
+
+    def start_range_mode(self) -> None:
+        if self.tool_var.get() != TOOL_RANGE:
+            self._tool_before_range = self.tool_var.get()
+        self.tool_var.set(TOOL_RANGE)
+        self.set_status("저장할 범위를 도면에서 끌어서 사각형으로 지정하세요. (Esc: 취소)")
+
+    def _on_range_mode(self) -> None:
+        mode = self.range_mode.get()
+        if mode == RANGE_CUSTOM and self.export_range is None:
+            self.start_range_mode()
+        self.draw_export_range()
+
+    def draw_export_range(self) -> None:
+        c = self.canvas
+        c.delete("exportrange")
+        info = ""
+        mode = self.range_mode.get() if hasattr(self, "range_mode") else RANGE_AUTO
+        if mode == RANGE_CUSTOM and self.export_range is not None:
+            x0, y0, x1, y1 = self.export_range
+            c.create_rectangle(*self.w2c(x0, y1), *self.w2c(x1, y0), outline=COLOR_RANGE, dash=(6, 3), width=2,
+                               tags=("world", "exportrange", "overlay"))
+            px, py = self.w2c(x0, y1)
+            c.create_text(px + 4, py + 4, text="저장 범위", anchor="nw", fill=COLOR_RANGE,
+                          font=self.fonts["small"], tags=("world", "exportrange", "overlay"))
+            info = f"{x1 - x0:,.0f} × {y1 - y0:,.0f} m"
+        elif mode == RANGE_VIEW:
+            info = "저장할 때 보이는 화면 그대로"
+        if hasattr(self, "range_info"):
+            self.range_info.set(info)
+
+    def export_bounds(self) -> tuple[float, float, float, float] | None:
+        """저장 범위 (m). None = 자동 (궤적 주변)."""
+        mode = self.range_mode.get()
+        if mode == RANGE_VIEW:
+            c = self.canvas
+            x0, y1 = self.c2w(0, 0)
+            x1, y0 = self.c2w(max(c.winfo_width(), 1), max(c.winfo_height(), 1))
+            return (x0, y0, x1, y1)
+        if mode == RANGE_CUSTOM:
+            return self.export_range
+        return None
+
+    def _on_color_mode(self, remember: bool = True) -> None:
         colored = self.color_mode.get()
+        if remember:
+            save_settings(drawing_colors=bool(colored))
         if getattr(self, "_legend_labels", None):
             self._legend_labels[0].config(text="장애물 선 (도면 색)" if colored else "장애물 선")
             self._legend_labels[1].config(text="장애물 아님 (흐리게)" if colored else "장애물 아님")
@@ -1507,6 +1641,7 @@ class SweptPathApp:
         self.render_drawing()
         self.draw_path()
         self.draw_results()
+        self.draw_export_range()
         self._update_hud()
 
     def _update_hud(self) -> None:
@@ -1722,6 +1857,7 @@ class SweptPathApp:
             pass
         cx, cy = self.w2c(sx, sy)
         L = self._arrow_len()
+        hide = self._path_hidden()
         hx, hy = self.w2c(sx + L * math.cos(sh), sy + L * math.sin(sh))
         c.create_line(cx, cy, hx, hy, arrow=tk.LAST, width=2, fill="#0070ff", tags=tags)
         c.create_oval(cx - 5, cy - 5, cx + 5, cy + 5, fill="#0070ff", outline="", tags=tags)
@@ -1731,9 +1867,13 @@ class SweptPathApp:
         for i, w in enumerate(pts):
             color = COLOR_PATH_FWD if w.gear == FORWARD else COLOR_PATH_REV
             dash = () if w.gear == FORWARD else (6, 4)
-            c.create_line(self._flat([prev, (w.x, w.y)]), fill=color, width=2, dash=dash, tags=tags)
-            px, py = self.w2c(w.x, w.y)
             is_dest = w is self.dest
+            if hide and not is_dest:  # 경로·경유점 숨기기: 목적지만 남긴다
+                prev = (w.x, w.y)
+                continue
+            if not hide:
+                c.create_line(self._flat([prev, (w.x, w.y)]), fill=color, width=2, dash=dash, tags=tags)
+            px, py = self.w2c(w.x, w.y)
             cusp = i + 1 < len(pts) and pts[i + 1].gear != w.gear
             r = 6 if is_dest else 4
             c.create_oval(px - r, py - r, px + r, py + r, fill=color, outline="black" if cusp else "",
@@ -1744,7 +1884,7 @@ class SweptPathApp:
                 ex, ey = self.w2c(w.x + L * math.cos(w.heading), w.y + L * math.sin(w.heading))
                 c.create_line(px, py, ex, ey, arrow=tk.LAST, width=2, fill=color, tags=tags)
             prev = (w.x, w.y)
-        sel = self._selected_point()
+        sel = None if hide else self._selected_point()
         if sel is not None:
             try:
                 px, py = self.w2c(*self._point_xy(*sel))
@@ -2004,10 +2144,14 @@ class SweptPathApp:
             self.result_text.delete("1.0", tk.END)
             self.result_text.config(state="disabled")
             self.scrub_label.set("")
+        if had and hasattr(self, "canvas"):
+            self.draw_path()  # 숨겼던 경로·경유점을 다시 보이게
         self._update_steps()
 
     def draw_results(self) -> None:
         c = self.canvas
+        if self.analysis is not None:
+            self.draw_path()  # '경로·경유점' 표시 설정 반영
         c.delete("result")
         a = self.analysis
         if a is None:
@@ -2191,21 +2335,48 @@ class SweptPathApp:
                 base = self.drawing.path
         elif with_base:
             messagebox.showinfo("안내", "열린 도면이 없어 결과만 저장합니다.")
+        if getattr(self, "_dxf_saving", False):
+            messagebox.showinfo("안내", "DXF 를 저장하는 중입니다. 끝난 뒤 다시 저장하세요.")
+            return
+        clip = self.export_bounds() if base else None
         default = (Path(base).stem + "_회전검토.dxf") if base else "회전검토결과.dxf"
         path = filedialog.asksaveasfilename(defaultextension=".dxf", initialfile=default,
                                             filetypes=[("DXF", "*.dxf")])
         if not path:
             return
-        try:
-            export_dxf(self.analysis, self.analysis_scenario, path, unit_scale=scale, base_drawing=base)
-        except Exception as exc:
-            traceback.print_exc()
-            messagebox.showerror("저장 실패", f"{type(exc).__name__}: {exc}")
-            return
         note = ""
         if base and self.drawing.removed_count:
             note = "  (원본 도면 위에 결과를 더한 것이라, 프로그램에서 지운 선도 원본대로 들어 있습니다)"
-        self.set_status(f"저장했습니다: {path}{note}")
+        if clip is not None:
+            note += "  (저장 범위에 걸친 객체만 남김)"
+        analysis, scenario = self.analysis, self.analysis_scenario
+        result: queue.Queue = queue.Queue()
+
+        def work():
+            try:
+                export_dxf(analysis, scenario, path, unit_scale=scale, base_drawing=base, clip_bounds=clip)
+                result.put(None)
+            except Exception as exc:  # pragma: no cover - 파일·변환 오류
+                traceback.print_exc()
+                result.put(exc)
+
+        def poll():
+            try:
+                err = result.get_nowait()
+            except queue.Empty:
+                self.root.after(200, poll)
+                return
+            self._dxf_saving = False
+            if err is not None:
+                messagebox.showerror("저장 실패", f"{type(err).__name__}: {err}")
+                self.set_status("DXF 저장 실패")
+            else:
+                self.set_status(f"저장했습니다: {path}{note}")
+
+        self._dxf_saving = True
+        self.set_status("DXF 저장 중... (큰 도면은 1~2분 걸릴 수 있습니다. 그동안 다른 작업을 해도 됩니다)")
+        threading.Thread(target=work, daemon=True).start()
+        self.root.after(200, poll)
 
     def export_figure_report(self, kind: str) -> None:
         """궤적 그림이 들어간 보고서 (PDF) 또는 그림 한 장 (PNG)."""
@@ -2232,7 +2403,8 @@ class SweptPathApp:
         cond = dict(getattr(self, "analysis_conditions", {}) or {})
         fn = report.export_pdf if kind == "pdf" else report.export_png
         fn(self.analysis, self.analysis_scenario, path, self.drawing,
-           getattr(self, "analysis_layers", set(self.obstacle_layers)), cond, self.color_mode.get())
+           getattr(self, "analysis_layers", set(self.obstacle_layers)), cond, self.color_mode.get(),
+           show=self._show_options(), bounds=self.export_bounds())
 
     def export_report(self) -> None:
         if not self.analysis:
@@ -2264,6 +2436,9 @@ class SweptPathApp:
             "start": list(self.start) if self.start else None,
             "scenario": scenario_to_dict(sc) if sc else None,
             "has_dest": self.dest is not None,
+            "show": self._show_options(),
+            "range_mode": self.range_mode.get(),
+            "export_range": list(self.export_range) if self.export_range else None,
             "options": {k: float(v.get()) for k, v in self.opt_vars.items()},
             "stationary_steer": bool(self.stationary_var.get()),
         }
@@ -2284,7 +2459,7 @@ class SweptPathApp:
                     self._dwg_base = None
                 self.obstacle_layers = set(data.get("obstacle_layers", [])) & set(self.layer_names)
                 self.color_mode.set(bool(data.get("drawing_colors", self.color_mode.get())))
-                self._on_color_mode()
+                self._on_color_mode(remember=False)
                 if self.drawing and data.get("removed_lines"):
                     if data.get("line_count") == len(self.drawing.polylines):
                         self.drawing.apply_removed_ranges(data["removed_lines"])
@@ -2315,6 +2490,15 @@ class SweptPathApp:
                     self.dest = wps[-1]
                     wps = wps[:-1]
                 self.waypoints = wps
+            for k, v in (data.get("show") or {}).items():
+                if k in self.show_vars:
+                    self.show_vars[k].set(bool(v))
+            if data.get("range_mode") in (RANGE_AUTO, RANGE_VIEW, RANGE_CUSTOM):
+                self.range_mode.set(data["range_mode"])
+            rng = data.get("export_range")
+            self.export_range = tuple(float(v) for v in rng) if rng and len(rng) == 4 else None
+            if self.range_mode.get() == RANGE_CUSTOM and self.export_range is None:
+                self.range_mode.set(RANGE_AUTO)
             self._obstacle_cache = None
             self._path_changed()
             self.fit_view()

@@ -33,6 +33,7 @@ C_WHEEL = (0, 150, 60)
 C_SNAP = (120, 120, 120)
 C_FWD = (208, 0, 208)
 C_REV = (255, 122, 0)
+C_CORNER = (255, 154, 0)
 
 _FONT_CANDIDATES = [
     ("malgun.ttf", "malgunbd.ttf"),
@@ -92,8 +93,15 @@ def _nice_length(meters: float) -> float:
 
 def render_figure(analysis: Analysis, scenario: Scenario, size: tuple[int, int], drawing=None,
                   obstacle_layers: set[str] | None = None, bounds: tuple[float, float, float, float] | None = None,
-                  line_scale: float = 1.0, labels: bool = True, use_colors: bool = False) -> Image.Image:
-    """도면 + 궤적 그림. bounds (m): 그릴 범위, 없으면 궤적 전체에 여유를 둔다."""
+                  line_scale: float = 1.0, labels: bool = True, use_colors: bool = False,
+                  show: dict | None = None) -> Image.Image:
+    """도면 + 궤적 그림. bounds (m): 그릴 범위, 없으면 궤적 전체에 여유를 둔다.
+
+    show: 화면 표시 설정 {"envelope", "clearance", "wheels", "corners", "snapshots", "path": bool}.
+          없으면 기본값 (모서리 궤적만 끔).
+    """
+    sh = {"envelope": True, "clearance": True, "wheels": True, "corners": False, "snapshots": True, "path": True}
+    sh.update(show or {})
     w, h = size
     if bounds is None:
         b = analysis.clearance_envelope.bounds if not analysis.clearance_envelope.is_empty else None
@@ -125,34 +133,40 @@ def render_figure(analysis: Analysis, scenario: Scenario, size: tuple[int, int],
     lw = max(int(round(2 * line_scale)), 1)
 
     # 차체 궤적 채움 (반투명)
-    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    od = ImageDraw.Draw(overlay)
-    for g in _geoms(analysis.envelope):
-        od.polygon(pts(g.exterior.coords), fill=(31, 95, 255, 46))
-        for hole in g.interiors:
-            od.polygon(pts(hole.coords), fill=(0, 0, 0, 0))
-    img = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
+    if sh["envelope"]:
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        od = ImageDraw.Draw(overlay)
+        for g in _geoms(analysis.envelope):
+            od.polygon(pts(g.exterior.coords), fill=(31, 95, 255, 46))
+            for hole in g.interiors:
+                od.polygon(pts(hole.coords), fill=(0, 0, 0, 0))
+        img = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
     d = ImageDraw.Draw(img)
 
-    for g in _geoms(analysis.clearance_envelope):
-        d.line(pts(g.exterior.coords), fill=C_CLEAR, width=max(lw // 2, 1))
-    for snap in analysis.snapshots:
-        for poly in snap.values():
-            p = pts(poly)
-            d.line(p + p[:1], fill=C_SNAP, width=1)
+    if sh["clearance"]:
+        for g in _geoms(analysis.clearance_envelope):
+            d.line(pts(g.exterior.coords), fill=C_CLEAR, width=max(lw // 2, 1))
+    if sh["snapshots"]:
+        for snap in analysis.snapshots:
+            for poly in snap.values():
+                p = pts(poly)
+                d.line(p + p[:1], fill=C_SNAP, width=1)
     for name, track in analysis.tracks.items():
-        if "wheel" in name and len(track) >= 2:
+        is_wheel = "wheel" in name
+        if len(track) >= 2 and ((is_wheel and sh["wheels"]) or (not is_wheel and sh["corners"])):
             step = max(1, len(track) // 4000)
-            d.line(pts(track[::step]), fill=C_WHEEL, width=max(lw // 2, 1))
-    for g in _geoms(analysis.envelope):
-        d.line(pts(g.exterior.coords), fill=C_ENV, width=lw + 1)
+            d.line(pts(track[::step]), fill=C_WHEEL if is_wheel else C_CORNER, width=max(lw // 2, 1))
+    if sh["envelope"]:
+        for g in _geoms(analysis.envelope):
+            d.line(pts(g.exterior.coords), fill=C_ENV, width=lw + 1)
 
     # 지정 경로와 점
     f_lbl = font(int(22 * line_scale), True)
     prev = (scenario.start_x, scenario.start_y)
     for i, wp in enumerate(scenario.waypoints):
         color = C_FWD if wp.gear == FORWARD else C_REV
-        d.line([T(prev), T((wp.x, wp.y))], fill=color, width=lw)
+        if sh["path"]:
+            d.line([T(prev), T((wp.x, wp.y))], fill=color, width=lw)
         prev = (wp.x, wp.y)
     r = 6 * line_scale
     sx, sy = T((scenario.start_x, scenario.start_y))
@@ -161,10 +175,12 @@ def render_figure(analysis: Analysis, scenario: Scenario, size: tuple[int, int],
         d.text((sx + 10, sy - 30 * line_scale), "출발", fill=(0, 112, 255), font=f_lbl)
     for i, wp in enumerate(scenario.waypoints):
         color = C_FWD if wp.gear == FORWARD else C_REV
+        last = i == len(scenario.waypoints) - 1
+        if not sh["path"] and not last:  # 경로·경유점 숨기기: 출발·도착만 남긴다
+            continue
         px, py = T((wp.x, wp.y))
         d.ellipse([px - r, py - r, px + r, py + r], fill=color)
         if labels:
-            last = i == len(scenario.waypoints) - 1
             d.text((px + 10, py - 30 * line_scale), "도착" if last else str(i + 1), fill=color, font=f_lbl)
 
     for i, c in enumerate(analysis.collisions, 1):
@@ -321,7 +337,9 @@ def _detail_page(analysis: Analysis, drawing_name: str, conditions: dict | None,
 
 
 def build_pages(analysis: Analysis, scenario: Scenario, drawing=None, obstacle_layers: set[str] | None = None,
-                conditions: dict | None = None, use_colors: bool = False) -> list[Image.Image]:
+                conditions: dict | None = None, use_colors: bool = False, show: dict | None = None,
+                bounds: tuple[float, float, float, float] | None = None) -> list[Image.Image]:
+    """show: 화면 표시 설정, bounds: 1쪽 전체 그림의 범위 (m, 없으면 궤적 주변)."""
     drawing_name = drawing.path.name if drawing is not None and drawing.path else ""
     ncol = min(len(analysis.collisions), 4)
     pages = 2 + (1 if ncol else 0)
@@ -332,7 +350,8 @@ def build_pages(analysis: Analysis, scenario: Scenario, drawing=None, obstacle_l
     top = _header(d, "차량 회전 궤적 검토", analysis, 1, pages)
     fig_box = (MARGIN, top + 60, PAGE[0] - MARGIN, PAGE[1] - 130)
     fw, fh_ = fig_box[2] - fig_box[0], fig_box[3] - fig_box[1]
-    fig = render_figure(analysis, scenario, (fw, fh_), drawing, obstacle_layers, use_colors=use_colors)
+    fig = render_figure(analysis, scenario, (fw, fh_), drawing, obstacle_layers, use_colors=use_colors,
+                        show=show, bounds=bounds)
     p1.paste(fig, fig_box[:2])
     d.rectangle(fig_box, outline=C_BORDER, width=2)
     sim = analysis.sim
@@ -363,7 +382,7 @@ def build_pages(analysis: Analysis, scenario: Scenario, drawing=None, obstacle_l
             hw = half if cw >= ch else half * cw / ch
             fig = render_figure(analysis, scenario, (cw, ch), drawing, obstacle_layers,
                                 bounds=(c.x - hw, c.y - hh, c.x + hw, c.y + hh), line_scale=1.2,
-                                use_colors=use_colors)
+                                use_colors=use_colors, show=show)
             p3.paste(fig, (x, y))
             d.rectangle([x, y, x + cw, y + ch], outline=C_BORDER, width=2)
             part = "트레일러" if c.part == "trailer" else "차체"
@@ -378,9 +397,10 @@ def build_pages(analysis: Analysis, scenario: Scenario, drawing=None, obstacle_l
 
 def export_pdf(analysis: Analysis, scenario: Scenario, out_path: str | Path, drawing=None,
                obstacle_layers: set[str] | None = None, conditions: dict | None = None,
-               use_colors: bool = False) -> Path:
+               use_colors: bool = False, show: dict | None = None,
+               bounds: tuple[float, float, float, float] | None = None) -> Path:
     out_path = Path(out_path)
-    pages = build_pages(analysis, scenario, drawing, obstacle_layers, conditions, use_colors)
+    pages = build_pages(analysis, scenario, drawing, obstacle_layers, conditions, use_colors, show, bounds)
     pages[0].save(out_path, "PDF", resolution=DPI, save_all=True, append_images=pages[1:],
                   title="차량 회전 궤적 검토", author="SweptPathChecker")
     return out_path
@@ -388,10 +408,11 @@ def export_pdf(analysis: Analysis, scenario: Scenario, out_path: str | Path, dra
 
 def export_png(analysis: Analysis, scenario: Scenario, out_path: str | Path, drawing=None,
                obstacle_layers: set[str] | None = None, conditions: dict | None = None,
-               use_colors: bool = False) -> Path:
+               use_colors: bool = False, show: dict | None = None,
+               bounds: tuple[float, float, float, float] | None = None) -> Path:
     """1쪽(판정 + 전체 궤적 그림)을 이미지로 저장."""
     out_path = Path(out_path)
-    build_pages(analysis, scenario, drawing, obstacle_layers, conditions, use_colors)[0].save(
+    build_pages(analysis, scenario, drawing, obstacle_layers, conditions, use_colors, show, bounds)[0].save(
         out_path, dpi=(DPI, DPI))
     return out_path
 

@@ -7,3 +7,4 @@ dist/
 *.zip
 selftest_result.txt
 .venv/
+user_settings.json
