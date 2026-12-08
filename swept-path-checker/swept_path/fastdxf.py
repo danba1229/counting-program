@@ -33,6 +33,21 @@ _READ_SECTIONS = (b"", b"TABLES", b"BLOCKS", b"ENTITIES")
 BYLAYER = -1
 BYBLOCK = -2
 
+# 채우기 표시 (폴리라인별 int8). 한 해치의 경계(구멍 포함)는 이어진 폴리라인으로 들어온다.
+FILL_NONE = 0  # 채우기 없음
+FILL_SOLID = 1  # 솔리드 채우기의 첫 경계 (SOLID/TRACE 는 면마다 1)
+FILL_PATTERN = 2  # 무늬 해치의 첫 경계
+FILL_CONT = 3  # 바로 앞 해치의 다음 경계 (구멍 등)
+
+
+def fill_kinds(first: int, n: int) -> list[int]:
+    """경계 n 개짜리 해치의 채우기 표시 목록."""
+    if n <= 0:
+        return []
+    if first == FILL_NONE:
+        return [FILL_NONE] * n
+    return [first] + [FILL_CONT] * (n - 1)
+
 
 def _aci_table() -> list[int]:
     try:
@@ -280,7 +295,7 @@ def parse_file(path: str | Path, skip_types: set[str], progress=None) -> Parsed:
                 elif code == 67 and int(v) == 1:
                     return
             if wide:  # 두께 있는 폴리선은 띠 모양 테두리로 읽어야 하므로 ezdxf 로
-                target.append(("F", layer_id(lay), text_of(etype, tags), None, color_code(aci, tc)))
+                target.append(("F", layer_id(lay), text_of(etype, tags), None, color_code(aci, tc), FILL_NONE))
             elif len(xs) >= 4 and len(xs) % 2 == 0:
                 if ext is not None and ext[0] == 0.0 and ext[1] == 0.0 and ext[2] == 1.0:
                     ext = None
@@ -402,7 +417,7 @@ def parse_file(path: str | Path, skip_types: set[str], progress=None) -> Parsed:
                     and (not weights or len(weights) == n):
                 target.append(("S", layer_id(lay), deg, knots, ctrl, weights or None, color_code(aci, tc)))
             else:  # 맞춤점만 있는 스플라인 등은 ezdxf 로
-                target.append(("F", layer_id(lay), text_of(etype, tags), None, color_code(aci, tc)))
+                target.append(("F", layer_id(lay), text_of(etype, tags), None, color_code(aci, tc), FILL_NONE))
             return
         if etype == b"VERTEX":
             if cur_poly is not None:
@@ -418,6 +433,7 @@ def parse_file(path: str | Path, skip_types: set[str], progress=None) -> Parsed:
         # 그 밖의 객체: ezdxf 로 변환하도록 원문을 남긴다
         lay = zero_raw
         aci = tc = None
+        solid_flag = None
         for code, v in tags:
             if code == 8:
                 lay = v
@@ -425,10 +441,18 @@ def parse_file(path: str | Path, skip_types: set[str], progress=None) -> Parsed:
                 aci = int(v)
             elif code == 420 and tc is None:
                 tc = int(v)
+            elif code == 70 and solid_flag is None:
+                solid_flag = int(v)
             elif code == 67 and int(v) == 1:
                 return
+        if etype == b"HATCH" or etype == b"MPOLYGON":
+            fk = FILL_SOLID if solid_flag == 1 else FILL_PATTERN
+        elif etype == b"SOLID" or etype == b"TRACE":
+            fk = FILL_SOLID
+        else:
+            fk = FILL_NONE
         verts = [] if etype == b"POLYLINE" else None
-        target.append(("F", layer_id(lay), text_of(etype, tags), verts, color_code(aci, tc)))
+        target.append(("F", layer_id(lay), text_of(etype, tags), verts, color_code(aci, tc), fk))
         if verts is not None:
             cur_poly = verts
 
@@ -568,15 +592,16 @@ class Converter:
         self.max_depth = max_depth
         self.cache: dict[tuple[str, float], tuple] = {}
         self.empty = (np.zeros((0, 2)), np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int32),
-                      np.zeros(0, dtype=np.int32))
+                      np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.int8))
         self.layer_rgb = parsed.layer_rgb()
 
     def records(self, recs: list, tol: float, depth: int, progress=None):
-        """기록 목록 → (점 배열, 폴리라인별 점 수, 폴리라인별 레이어 번호, 폴리라인별 색 코드)"""
+        """기록 목록 → (점 배열, 폴리라인별 점 수, 레이어 번호, 색 코드, 채우기 표시)"""
         v_chunks: list[np.ndarray] = []
         n_chunks: list[np.ndarray] = []
         l_chunks: list[np.ndarray] = []
         c_chunks: list[np.ndarray] = []
+        f_chunks: list[np.ndarray] = []
 
         lines = [r for r in recs if r[0] == "L"]
         if lines:
@@ -584,11 +609,13 @@ class Converter:
             n_chunks.append(np.full(len(lines), 2, dtype=np.int64))
             l_chunks.append(np.array([r[1] for r in lines], dtype=np.int32))
             c_chunks.append(np.array([r[6] for r in lines], dtype=np.int32))
+            f_chunks.append(np.zeros(len(lines), dtype=np.int8))
         del lines
 
         s_verts: list[np.ndarray] = []  # 낱개 폴리라인
         s_layers: list[int] = []
         s_colors: list[int] = []
+        s_fills: list[int] = []
         total = len(recs)
         for k, r in enumerate(recs):
             kind = r[0]
@@ -609,6 +636,7 @@ class Converter:
                 s_verts.append(pts)
                 s_layers.append(lay)
                 s_colors.append(col)
+                s_fills.append(FILL_NONE)
             elif kind == "A":
                 _, lay, cx, cy, rad, a0, a1, full, ext, cz, col = r
                 span = 360.0 if full else ((a1 - a0) % 360.0 or 360.0)
@@ -619,11 +647,13 @@ class Converter:
                 s_verts.append(pts)
                 s_layers.append(lay)
                 s_colors.append(col)
+                s_fills.append(FILL_NONE)
             elif kind == "S":
                 _, lay, deg, knots, ctrl, weights, col = r
                 s_verts.append(_spline_points(deg, knots, ctrl, weights, tol))
                 s_layers.append(lay)
                 s_colors.append(col)
+                s_fills.append(FILL_NONE)
             elif kind == "I":
                 got = self.insert(r, tol, depth)
                 if got is not None:
@@ -631,21 +661,28 @@ class Converter:
                     n_chunks.append(got[1])
                     l_chunks.append(got[2])
                     c_chunks.append(got[3])
+                    f_chunks.append(got[4])
             elif kind == "F":
-                _, lay, text, vtexts, col = r
-                for pts in self.fallback(text, vtexts, tol):
+                _, lay, text, vtexts, col, fk = r
+                rings = self.fallback(text, vtexts, tol)
+                # SOLID/TRACE 는 면마다 따로 칠하고, 해치는 첫 경계 + 이어지는 경계(구멍)로 표시
+                kinds = [fk] * len(rings) if fk == FILL_SOLID and not text.startswith("  0\nHATCH") \
+                    and not text.startswith("  0\nMPOLYGON") else fill_kinds(fk, len(rings))
+                for pts, k in zip(rings, kinds):
                     s_verts.append(pts)
                     s_layers.append(lay)
                     s_colors.append(col)
+                    s_fills.append(k)
         if s_verts:
             v_chunks.append(np.concatenate(s_verts))
             n_chunks.append(np.array([len(p) for p in s_verts], dtype=np.int64))
             l_chunks.append(np.array(s_layers, dtype=np.int32))
             c_chunks.append(np.array(s_colors, dtype=np.int32))
+            f_chunks.append(np.array(s_fills, dtype=np.int8))
         if not v_chunks:
             return self.empty
         return (np.concatenate(v_chunks), np.concatenate(n_chunks), np.concatenate(l_chunks),
-                np.concatenate(c_chunks))
+                np.concatenate(c_chunks), np.concatenate(f_chunks))
 
     def block(self, name: str, tol: float, depth: int):
         key = (name, tol)
@@ -657,10 +694,10 @@ class Converter:
         if blk is None or depth > self.max_depth:
             return self.empty
         bx, by, recs = blk
-        verts, counts, layers, colors = self.records(recs, tol, depth)
+        verts, counts, layers, colors, fills = self.records(recs, tol, depth)
         if bx or by:
             verts = verts - (bx, by)
-        got = (verts, counts, layers, colors)
+        got = (verts, counts, layers, colors, fills)
         self.cache[key] = got
         return got
 
@@ -669,7 +706,7 @@ class Converter:
         scale = max(abs(sx), abs(sy), 1e-9)
         # 크게 확대해 넣는 블록은 블록 좌표에서 더 촘촘히 나눠야 결과가 매끈하다
         child_tol = 2.0 ** math.floor(math.log2(tol / scale))
-        verts, counts, layers, colors = self.block(name, child_tol, depth + 1)
+        verts, counts, layers, colors, fills = self.block(name, child_tol, depth + 1)
         if not len(counts):
             return None
         c, s = math.cos(math.radians(rot)), math.sin(math.radians(rot))
@@ -695,9 +732,9 @@ class Converter:
             ins_rgb = int(self.layer_rgb[lay]) if lay < len(self.layer_rgb) else 0xFFFFFF
         col_out = np.where(colors == BYBLOCK, ins_rgb, colors).astype(np.int32)
         if len(outs) == 1:
-            return outs[0], counts, lay_out, col_out
+            return outs[0], counts, lay_out, col_out, fills
         return (np.concatenate(outs), np.tile(counts, len(outs)), np.tile(lay_out, len(outs)),
-                np.tile(col_out, len(outs)))
+                np.tile(col_out, len(outs)), np.tile(fills, len(outs)))
 
 
 def guess_scale(parsed: Parsed) -> float:

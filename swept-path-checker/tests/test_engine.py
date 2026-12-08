@@ -543,3 +543,51 @@ def test_report_figure_keeps_removed_lines(sample):
     screen_after = np.asarray(DrawingRenderer(d).render(400, 300, s, -x0 * s, y1 * s, obs))
     assert np.array_equal(before, after)  # 보고서 그림: 지운 기둥도 그대로
     assert not np.array_equal(screen_before, screen_after)  # 화면: 지운 기둥은 빠짐
+
+
+@pytest.mark.parametrize("engine", ["fast", "ezdxf"])
+def test_hatch_fill_kinds_and_rendering(tmp_path, engine):
+    """해치: 솔리드/무늬 구분, 구멍(두 번째 경계)은 칠하지 않음, 블록 안 해치도, 충돌 검사는 경계만."""
+    import ezdxf
+    from swept_path.drawing import cached_drawing
+    from swept_path.render import DrawingRenderer
+
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 6  # m
+    doc.layers.add("H", color=1)  # 빨강
+    msp = doc.modelspace()
+    h = msp.add_hatch(color=256, dxfattribs={"layer": "H"})  # 솔리드, 가운데 구멍
+    h.paths.add_polyline_path([(0, 0), (10, 0), (10, 10), (0, 10)], is_closed=True, flags=1)
+    h.paths.add_polyline_path([(4, 4), (6, 4), (6, 6), (4, 6)], is_closed=True, flags=16)
+    p = msp.add_hatch(color=5, dxfattribs={"layer": "H"})  # 무늬 해치 (파랑)
+    p.set_pattern_fill("ANSI31", scale=0.5)
+    p.paths.add_polyline_path([(20, 0), (30, 0), (30, 10), (20, 10)], is_closed=True, flags=1)
+    blk = doc.blocks.new("B")
+    b = blk.add_hatch(color=3)  # 블록 안 솔리드 (초록)
+    b.paths.add_polyline_path([(0, 0), (4, 0), (4, 4), (0, 4)], is_closed=True, flags=1)
+    msp.add_blockref("B", (40, 0))
+    msp.add_blockref("B", (40, 6))
+    msp.add_line((0, -2), (50, -2))
+    path = tmp_path / "hatch.dxf"
+    doc.saveas(path)
+
+    d = load_drawing(path, cache_dir=tmp_path, engine=engine)
+    assert d.fills is not None
+    kinds = sorted(d.fills.tolist())
+    assert kinds == [0, 1, 1, 1, 2, 3]
+    again = cached_drawing(path, cache_dir=tmp_path)
+    assert again is not None and np.array_equal(again.fills, d.fills)
+
+    s = 10.0  # 1 m = 10 px, 원점 (0, 0) → (5, 115)
+    r = DrawingRenderer(d)
+    img = r.render(500, 130, s, 5, 115, {"H", "0"}, use_colors=True)
+    px = lambda x, y: img.getpixel((int(5 + x * s), int(115 - y * s)))  # noqa: E731
+    solid = px(2, 2)
+    assert solid[0] > 200 and solid[1] < 160 and solid[2] < 160  # 빨강으로 칠해짐
+    assert px(5, 5) == (255, 255, 255)  # 구멍은 비어 있음
+    pat = px(25.3, 5.3)
+    assert pat != (255, 255, 255) and pat[2] >= pat[0]  # 옅은 파랑 바탕
+    blk_px = px(42, 2), px(42, 8)
+    assert all(c[1] > c[0] and c[1] > c[2] for c in blk_px)  # 블록 안 해치 둘 다 초록
+    plain = r.render(500, 130, s, 5, 115, {"H", "0"}, use_colors=False)
+    assert plain.getpixel((int(5 + 2 * s), int(115 - 2 * s))) == (255, 255, 255)  # 흑백 표시는 채우지 않음

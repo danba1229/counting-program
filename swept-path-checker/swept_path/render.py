@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 from .drawing import Drawing
 
@@ -15,6 +15,9 @@ COLOR_BG = (255, 255, 255)
 COLOR_OBSTACLE = (32, 32, 32)
 COLOR_OTHER = (200, 200, 200)
 CHUNK = 20000  # 한 번에 처리할 폴리라인 수
+FILL_ALPHA_SOLID = 0.6  # 솔리드 해치: 선 색을 이만큼 진하게 칠한다 (나머지는 흰색)
+FILL_ALPHA_PATTERN = 0.18  # 무늬 해치: 옅은 바탕색으로만 칠한다
+FILL_MIN_PX = 2.0  # 이보다 작은 해치는 칠하지 않는다
 
 
 class DrawingRenderer:
@@ -109,6 +112,7 @@ class DrawingRenderer:
                 pos += 2 * n
 
         if use_colors and d.colors is not None and len(d.colors) == len(d.layer_index):
+            self._draw_fills(img, idx, k, tx, ty, obst_flags, include_removed)
             disp = display_colors(d.colors[idx], is_obst)
             # 장애물 아닌 선을 먼저, 장애물을 나중에 (위에 보이도록)
             for obst in (False, True):
@@ -119,6 +123,82 @@ class DrawingRenderer:
         draw_group(~is_obst, COLOR_OTHER)
         draw_group(is_obst, COLOR_OBSTACLE)
         return img
+
+    def _draw_fills(self, img: Image.Image, idx: np.ndarray, k: float, tx: float, ty: float,
+                    obst_flags: np.ndarray, include_removed: bool) -> None:
+        """해치 내부를 칠한다 (선보다 먼저). 경계가 여러 개면 짝홀 규칙으로 구멍을 남긴다."""
+        d = self.d
+        fills = d.fills
+        if fills is None or len(fills) != len(d.layer_index):
+            return
+        n = len(fills)
+        vis_fill = idx[fills[idx] > 0]
+        if len(vis_fill) == 0:
+            return
+        # 보이는 경계가 속한 해치의 첫 경계(머리) 찾기
+        is_head = (fills == 1) | (fills == 2)
+        head_pos = np.nonzero(is_head)[0]
+        if len(head_pos) == 0:
+            return
+        hi = np.searchsorted(head_pos, vis_fill, side="right") - 1
+        hi = hi[hi >= 0]
+        heads = np.unique(head_pos[hi])
+        # 해치의 끝 = 머리 다음에서 처음으로 '이어지는 경계'가 아닌 위치
+        not_cont = np.nonzero(fills != 3)[0]
+        ends = not_cont[np.minimum(np.searchsorted(not_cont, heads, side="right"), len(not_cont) - 1)]
+        ends = np.where(ends > heads, ends, n)
+        removed = d.removed
+        if not include_removed and removed is not None and len(removed) == n:
+            keep = ~removed[heads]
+            heads, ends = heads[keep], ends[keep]
+        if len(heads) == 0:
+            return
+        bb = d.bboxes
+        size_px = np.maximum(bb[heads, 2] - bb[heads, 0], bb[heads, 3] - bb[heads, 1]) * k
+        keep = size_px >= FILL_MIN_PX
+        heads, ends = heads[keep], ends[keep]
+        if len(heads) == 0:
+            return
+        if len(obst_flags):
+            is_obst = obst_flags[d.layer_index[heads]]
+        else:
+            is_obst = np.zeros(len(heads), bool)
+        line_rgb = display_colors(d.colors[heads], is_obst)
+        c = np.stack([(line_rgb >> 16) & 255, (line_rgb >> 8) & 255, line_rgb & 255], axis=1).astype(float)
+        alpha = np.where(fills[heads] == 1, FILL_ALPHA_SOLID, FILL_ALPHA_PATTERN)[:, None]
+        c = np.clip(np.rint(c * alpha + 255.0 * (1 - alpha)), 0, 255).astype(int)
+        W, H = img.size
+        draw = ImageDraw.Draw(img)
+        offsets, verts = d.offsets, d.verts
+
+        def ring_xy(i: int) -> np.ndarray:
+            p = verts[offsets[i]:offsets[i + 1]]
+            xy = np.empty((len(p), 2))
+            xy[:, 0] = p[:, 0] * k + tx
+            xy[:, 1] = -p[:, 1] * k + ty
+            return np.clip(xy, -1e6, 1e6)
+
+        for h, e, col in zip(heads.tolist(), ends.tolist(), map(tuple, c.tolist())):
+            rings = [ring_xy(i) for i in range(h, e) if offsets[i + 1] - offsets[i] >= 3]
+            if not rings:
+                continue
+            if len(rings) == 1:
+                draw.polygon(rings[0].ravel().tolist(), fill=col)
+                continue
+            # 여러 경계: 경계들의 화면 범위 안에서 짝홀 마스크를 만들어 붙인다
+            allp = np.concatenate(rings)
+            x0 = max(int(np.floor(allp[:, 0].min())), 0)
+            y0 = max(int(np.floor(allp[:, 1].min())), 0)
+            x1 = min(int(np.ceil(allp[:, 0].max())) + 1, W)
+            y1 = min(int(np.ceil(allp[:, 1].max())) + 1, H)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            mask = Image.new("1", (x1 - x0, y1 - y0), 0)
+            for r in rings:
+                one = Image.new("1", mask.size, 0)
+                ImageDraw.Draw(one).polygon((r - (x0, y0)).ravel().tolist(), fill=1)
+                mask = ImageChops.logical_xor(mask, one)
+            img.paste(col, (x0, y0, x1, y1), mask)
 
 
 def display_colors(rgb: np.ndarray, is_obstacle: np.ndarray) -> np.ndarray:
