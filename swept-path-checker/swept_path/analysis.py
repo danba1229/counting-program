@@ -12,7 +12,7 @@ from shapely.geometry import LineString, Polygon
 import shapely.ops
 from shapely.ops import unary_union
 
-from .geometry import body_polygons, tractor_points, trailer_points
+from .geometry import body_polygons, tractor_points, trailer_points, wheel_polygons
 from .simulate import FORWARD, Scenario, SimOptions, SimResult, Simulator
 from .vehicles import Vehicle
 
@@ -55,6 +55,7 @@ class Analysis:
     clearance_envelope: object  # 여유폭 포함 궤적
     tracks: dict[str, np.ndarray]  # 바퀴/모서리 궤적
     snapshots: list[dict[str, np.ndarray]] = field(default_factory=list)
+    snapshot_wheels: list[list[np.ndarray]] = field(default_factory=list)  # 윤곽마다 바퀴 (조향 반영)
     max_steer_deg: float = 0.0
     max_articulation_deg: float = 0.0
     # 전체 주행 중 차체와 장애물 사이 최소 거리 (m). 가까운 장애물이 없으면 None (= gap_probe 이상)
@@ -271,8 +272,11 @@ def analyze(vehicle: Vehicle, sim: SimResult, lines: list[LineString], tree: STR
     for j in range(1, len(sim.leg)):
         if sim.leg[j] != sim.leg[j - 1]:
             idx.append(j - 1)
+    snapshot_wheels = []
     for i in sorted(set(idx)):
         snapshots.append(body_polygons(vehicle, sim.x[i], sim.y[i], sim.theta[i], sim.phi[i]))
+        snapshot_wheels.append(wheel_polygons(vehicle, sim.x[i], sim.y[i], sim.theta[i], sim.phi[i],
+                                              sim.steer[i]))
 
     max_art = 0.0
     if vehicle.is_articulated and len(sim.theta):
@@ -283,7 +287,7 @@ def analyze(vehicle: Vehicle, sim: SimResult, lines: list[LineString], tree: STR
     return Analysis(
         vehicle=vehicle, sim=sim, feasible=feasible, reasons=reasons, warnings=warnings,
         collisions=collisions, envelope=envelope, clearance_envelope=clearance_env,
-        tracks=tracks, snapshots=snapshots,
+        tracks=tracks, snapshots=snapshots, snapshot_wheels=snapshot_wheels,
         max_steer_deg=float(np.degrees(np.max(np.abs(sim.steer)))) if len(sim.steer) else 0.0,
         max_articulation_deg=max_art,
         min_gap=min_gap, min_gap_at=min_gap_at, gap_probe=probe,

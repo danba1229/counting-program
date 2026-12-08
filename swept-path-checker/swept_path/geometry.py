@@ -89,6 +89,53 @@ def body_polygons(v: Vehicle, x: float, y: float, theta: float, phi: float | Non
     return polys
 
 
+def wheel_size(v: Vehicle) -> tuple[float, float]:
+    """그림용 바퀴 크기 (지름, 폭) m. 축간거리로 대략 정한다 (승용 약 0.65 m, 버스·트럭 약 1.0 m)."""
+    length = float(np.clip(0.22 * v.wheelbase, 0.6, 1.0))
+    width = 0.22 if length < 0.8 else 0.3
+    return length, width
+
+
+def front_wheel_angles(v: Vehicle, steer: float) -> tuple[float, float]:
+    """자전거 모델 조향각 → (왼쪽, 오른쪽) 앞바퀴 각 (애커만). 안쪽 바퀴가 더 많이 꺾인다."""
+    if abs(steer) < 1e-6:
+        return 0.0, 0.0
+    r = v.wheelbase / np.tan(steer)  # 뒷축 중심 회전반경 (+: 왼쪽으로 돎)
+    left = float(np.arctan2(v.wheelbase, r - v.track / 2))
+    right = float(np.arctan2(v.wheelbase, r + v.track / 2))
+    if steer < 0:  # 오른쪽으로 돌 때 arctan2 결과를 같은 쪽 각으로
+        left -= np.pi
+        right -= np.pi
+    return left, right
+
+
+def wheel_polygons(v: Vehicle, x: float, y: float, theta: float, phi: float | None = None,
+                   steer: float = 0.0) -> list[np.ndarray]:
+    """바퀴 사각형(4x2) 목록: 앞바퀴는 조향만큼 (안쪽·바깥쪽 각을 따로) 꺾고, 트레일러 바퀴도 그린다."""
+    wl, ww = wheel_size(v)
+
+    def rect(p, ang):
+        c, s = np.cos(ang), np.sin(ang)
+        f = np.array([c, s]) * wl / 2
+        l = np.array([-s, c]) * ww / 2
+        return np.array([p + f + l, p + f - l, p - f - l, p - f + l])
+
+    pts = tractor_points(v, x, y, theta)
+    a_l, a_r = front_wheel_angles(v, float(steer))
+    out = [
+        rect(pts["wheel_fl"], theta + a_l),
+        rect(pts["wheel_fr"], theta + a_r),
+        rect(pts["wheel_rl"], theta),
+        rect(pts["wheel_rr"], theta),
+    ]
+    if v.is_articulated and phi is not None and v.trailer_wheelbase > 0:
+        if v.trailer_track > 0:
+            tp = trailer_points(v, pts["hitch"], phi)
+            out.append(rect(tp["trailer_wheel_l"], phi))
+            out.append(rect(tp["trailer_wheel_r"], phi))
+    return out
+
+
 def guide_point(v: Vehicle, x: float, y: float, theta: float, phi: float, gear: int) -> np.ndarray:
     """경로를 따라가는 기준점.
 

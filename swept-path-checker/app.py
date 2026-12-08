@@ -33,7 +33,7 @@ from swept_path.drawing import (  # noqa: E402
 from swept_path.export import (  # noqa: E402
     export_dxf, export_report, load_project, save_project, scenario_from_dict, scenario_to_dict,
 )
-from swept_path.geometry import body_polygons  # noqa: E402
+from swept_path.geometry import body_polygons, wheel_polygons  # noqa: E402
 from swept_path.render import DrawingRenderer, preview_transform  # noqa: E402
 from swept_path.ui_theme import (  # noqa: E402
     BG, BORDER, DANGER, DANGER_BG, MUTED, PRIMARY, PRIMARY_DARK, SUCCESS, SUCCESS_BG, TEXT, WARN, WARN_BG,
@@ -2176,6 +2176,9 @@ class SweptPathApp:
             for snap in a.snapshots:
                 for poly in snap.values():
                     c.create_polygon(self._flat(poly), outline=COLOR_SNAP, fill="", tags=tags)
+            for wheels in a.snapshot_wheels:  # 윤곽마다 바퀴 (앞바퀴는 그 자리의 조향만큼 꺾음)
+                for poly in wheels:
+                    c.create_polygon(self._flat(poly), outline="", fill=COLOR_SNAP, tags=tags)
         for name, track in a.tracks.items():
             is_wheel = "wheel" in name
             if (is_wheel and show["wheels"]) or (not is_wheel and show["corners"]):
@@ -2220,7 +2223,7 @@ class SweptPathApp:
             fill, outline = "#fed7aa", "#ea580c"  # 여유폭 부족: 주황
         for poly in body_polygons(v, sim.x[i], sim.y[i], sim.theta[i], sim.phi[i]).values():
             c.create_polygon(self._flat(poly), outline=outline, fill=fill, width=2, tags=tags)
-        for poly in self._wheel_polygons(v, sim.x[i], sim.y[i], sim.theta[i], sim.phi[i], sim.steer[i]):
+        for poly in wheel_polygons(v, sim.x[i], sim.y[i], sim.theta[i], sim.phi[i], sim.steer[i]):
             c.create_polygon(self._flat(poly), outline="", fill="#111827", tags=tags)
         # 진행 방향 화살표 (전진: 앞쪽 / 후진: 뒤쪽)
         th = sim.theta[i]
@@ -2236,39 +2239,6 @@ class SweptPathApp:
             msg += f" · ⚠ {getattr(hit, 'label', '충돌')}"
         self.scrub_label.set(msg)
         self.set_status(msg)
-
-    @staticmethod
-    def _wheel_polygons(v: Vehicle, x: float, y: float, theta: float, phi: float, steer: float) -> list:
-        """바퀴 4개(+트레일러 바퀴). 앞바퀴는 조향각만큼 꺾어서 그린다."""
-        def rect(cx, cy, ang, length, width):
-            c, s = math.cos(ang), math.sin(ang)
-            f = np.array([c, s]) * length / 2
-            l = np.array([-s, c]) * width / 2
-            p = np.array([cx, cy])
-            return np.array([p + f + l, p + f - l, p - f - l, p - f + l])
-
-        wl, ww = 0.9, 0.3
-        out = []
-        c, s = math.cos(theta), math.sin(theta)
-        fwd, left = np.array([c, s]), np.array([-s, c])
-        rear = np.array([x, y])
-        front = rear + v.wheelbase * fwd
-        ht = v.track / 2
-        for side in (1, -1):
-            r = rear + side * ht * left
-            out.append(rect(r[0], r[1], theta, wl, ww))
-            f = front + side * ht * left
-            out.append(rect(f[0], f[1], theta + steer, wl, ww))
-        if v.is_articulated and phi is not None and v.trailer_wheelbase > 0:
-            hitch = rear - v.hitch_offset * fwd
-            tf = np.array([math.cos(phi), math.sin(phi)])
-            tl = np.array([-math.sin(phi), math.cos(phi)])
-            axle = hitch - v.trailer_wheelbase * tf
-            tht = (v.trailer_track or v.trailer_width * 0.85) / 2
-            for side in (1, -1):
-                p = axle + side * tht * tl
-                out.append(rect(p[0], p[1], phi, wl, ww))
-        return out
 
     # ---------------- 주행 재생 ----------------
     def toggle_play(self) -> None:

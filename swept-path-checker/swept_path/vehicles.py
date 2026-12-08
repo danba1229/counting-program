@@ -141,6 +141,42 @@ def builtin_vehicles() -> list[Vehicle]:
             builtin=True,
         ),
         Vehicle(
+            key="sedan_sonata",
+            name="중형 승용 (쏘나타 디 엣지)",
+            width=1.86,
+            height=1.445,
+            wheelbase=2.84,
+            front_overhang=0.95,
+            rear_overhang=1.12,
+            track=1.618,
+            min_turn_radius=5.5,
+            lock_to_lock_s=3.0,
+            note=(
+                "현대 쏘나타 디 엣지 27MY 공식 제원표(hyundai.com) 기준: 전장 4,910 / 전폭 1,860 / 전고 1,445 / "
+                "축거 2,840 / 윤거 전 1,618 · 후 1,625mm (18인치). "
+                "앞·뒤 내민길이(0.95 / 1.12 m, 합계는 공식값 2.07 m)와 최소회전반경(5.5 m)은 공식 자료에 없어 추정값"
+            ),
+            builtin=True,
+        ),
+        Vehicle(
+            key="sedan_grandeur",
+            name="준대형 승용 (더 뉴 그랜저)",
+            width=1.88,
+            height=1.46,
+            wheelbase=2.895,
+            front_overhang=0.985,
+            rear_overhang=1.17,
+            track=1.624,
+            min_turn_radius=5.8,
+            lock_to_lock_s=3.0,
+            note=(
+                "현대 더 뉴 그랜저 27FL 공식 제원표(hyundai.com) 기준: 전장 5,050 / 전폭 1,880 / 전고 1,460 / "
+                "축거 2,895 / 앞 내민길이 985 / 뒤 내민길이 1,170 / 윤거 전 1,624 · 후 1,631mm (20인치). "
+                "최소회전반경(5.8 m)은 공식 자료에 없어 추정값"
+            ),
+            builtin=True,
+        ),
+        Vehicle(
             key="minibus_county",
             name="미니버스 (카운티 장축)",
             width=2.035,

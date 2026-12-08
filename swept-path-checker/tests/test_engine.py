@@ -591,3 +591,40 @@ def test_hatch_fill_kinds_and_rendering(tmp_path, engine):
     assert all(c[1] > c[0] and c[1] > c[2] for c in blk_px)  # 블록 안 해치 둘 다 초록
     plain = r.render(500, 130, s, 5, 115, {"H", "0"}, use_colors=False)
     assert plain.getpixel((int(5 + 2 * s), int(115 - 2 * s))) == (255, 255, 255)  # 흑백 표시는 채우지 않음
+
+
+def test_sonata_grandeur_official_dimensions():
+    """공식 제원표 값: 전장·전폭·축거 (내민길이 합계가 전장과 맞는지)."""
+    s, g = VEHICLES["sedan_sonata"], VEHICLES["sedan_grandeur"]
+    assert math.isclose(s.overall_length, 4.91) and s.width == 1.86 and s.wheelbase == 2.84
+    assert math.isclose(g.overall_length, 5.05) and g.width == 1.88 and g.wheelbase == 2.895
+    assert (g.front_overhang, g.rear_overhang) == (0.985, 1.17)
+    assert not s.validate() and not g.validate()
+
+
+def test_snapshot_wheels_follow_steering():
+    """차량 윤곽마다 바퀴 4개, 회전 중에는 앞바퀴가 꺾이고 안쪽 바퀴가 더 꺾인다 (애커만)."""
+    from swept_path.geometry import front_wheel_angles, wheel_polygons
+
+    v = VEHICLES["sedan_sonata"]
+    sc = Scenario(0, 0, 0, [Waypoint(20, 0), Waypoint(40, -20), Waypoint(40, -45, FORWARD, -math.pi / 2)])
+    a = run_check(v, sc, [])
+    assert len(a.snapshot_wheels) == len(a.snapshots) and all(len(w) == 4 for w in a.snapshot_wheels)
+
+    def heading(poly):
+        d = poly[0] - poly[3]
+        return math.atan2(d[1], d[0])
+
+    # 오른쪽으로 돌 때: 오른쪽(안쪽) 앞바퀴가 더 많이 꺾인다
+    left, right = front_wheel_angles(v, -0.5)
+    assert right < left < 0
+    w = wheel_polygons(v, 0, 0, 0.0, None, -0.5)
+    assert math.isclose(heading(w[0]), left, abs_tol=1e-9) and math.isclose(heading(w[1]), right, abs_tol=1e-9)
+    assert heading(w[2]) == 0 and heading(w[3]) == 0
+    l2, r2 = front_wheel_angles(v, 0.5)
+    assert math.isclose(l2, -right) and math.isclose(r2, -left)
+    # 실제 주행 중 꺾인 윤곽이 있다
+    turned = [ws for ws in a.snapshot_wheels if abs(heading(ws[0]) - heading(ws[2])) > math.radians(5)]
+    assert turned
+    tw = wheel_polygons(VEHICLES["semitrailer"], 0, 0, 0.0, 0.3, 0.2)
+    assert len(tw) == 6

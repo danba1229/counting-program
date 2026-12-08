@@ -151,6 +151,9 @@ def render_figure(analysis: Analysis, scenario: Scenario, size: tuple[int, int],
             for poly in snap.values():
                 p = pts(poly)
                 d.line(p + p[:1], fill=C_SNAP, width=1)
+        for wheels in getattr(analysis, "snapshot_wheels", []):
+            for poly in wheels:
+                d.polygon(pts(poly), fill=C_SNAP)
     for name, track in analysis.tracks.items():
         is_wheel = "wheel" in name
         if len(track) >= 2 and ((is_wheel and sh["wheels"]) or (not is_wheel and sh["corners"])):
